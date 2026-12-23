@@ -25,6 +25,64 @@ It remembers your PS4's address, connects on startup and shows every plugin from
 
 ---
 
+## Screenshots
+
+*The screenshots use sample plugin, mod and package names and a sample console address. Your PS4's
+IP and library will differ.*
+
+### Plugin tool
+
+![PS4 Manager plugin tool](screenshots/ps4-manager-plugins.png)
+
+*GoldHEN plugins grouped by default and per-game sections, with enabled/disabled state and the full
+path on the PS4.*
+
+### Minecraft Java mods
+
+![PS4 Manager Minecraft Java mods](screenshots/ps4-manager-minecraft.png)
+
+*A Fabric instance with enabled and disabled mods, plus the drop area for jars, archives and mod
+packs.*
+
+### PKG manager
+
+![PS4 Manager PKG manager](screenshots/ps4-manager-pkg.png)
+
+*Console installer status, installing from a link or this PC, and packages already on the PS4.*
+
+### Settings
+
+![PS4 Manager settings](screenshots/ps4-manager-settings.png)
+
+*Saved PS4 connection details and the paths the app manages over FTP.*
+
+---
+
+## PS4 jailbreak settings
+
+PS4 Manager connects to a **jailbroken PS4 running GoldHEN**. Before connecting, run GoldHEN and
+enable its servers:
+
+1. **GoldHEN → Server Settings → Enable FTP Server** — port `2121`, anonymous login with no
+   password (the app's defaults).
+2. **Enable PayLoader Server** (BinLoader) — port `9090`. This is optional and only needed for
+   payload features: the connected notification, **Homebrew dev → Send payload…**, or letting the
+   PKG manager push an installer payload. The app also probes ports `9020` and `9021`.
+3. Optional: **KLog Server** — port `3232`, used by **Homebrew dev → Read kernel log**.
+
+For installing and uninstalling packages, also start **Remote Package Installer** (port `12800`),
+or put an installer payload such as `rpi.bin` in `payloads/` so the PKG manager can start the
+service over BinLoader. Sending and deleting `.pkg` files over FTP needs only the FTP server.
+
+![GoldHEN Server Settings with FTP and PayLoader enabled](screenshots/goldhen-server-settings.jpg)
+
+*GoldHEN → Server Settings: **Enable FTP Server** and **Enable PayLoader Server** are both ticked.*
+
+The full checklist, paths, `config.ini` values and troubleshooting are in
+**[JAILBREAK.md](JAILBREAK.md)**.
+
+---
+
 ## Features
 
 **Plugin tool**
@@ -214,7 +272,9 @@ It remembers your PS4's address, connects on startup and shows every plugin from
 
 ## Getting started
 
-1. On the PS4: run GoldHEN and enable its **FTP server** (GoldHEN settings menu).
+1. On the PS4: run GoldHEN and enable **Enable FTP Server** (and **Enable PayLoader Server** if
+   you want payload features) in **Settings → GoldHEN → Server Settings** — see
+   [PS4 jailbreak settings](#ps4-jailbreak-settings).
 2. Run `python3 ps4_manager.py`.
 3. In **Settings** type your PS4's IP (the address shown on the console), press
    **Find my PS4 on the network** if you don't know it, then **Save & connect**.
