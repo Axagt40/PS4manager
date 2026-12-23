@@ -5,8 +5,9 @@ PS4 Manager
 ===========
 
 A tiny, modern-looking desktop app for a jailbroken PS4, talking to the FTP
-server GoldHEN runs on it (port 2121, anonymous login). Today it manages plugins
-and files; it is meant to grow more PS4 tools over time.
+server GoldHEN runs on it (port 2121, anonymous login). It manages plugins, PS4
+package files, plugins and Minecraft: Java Edition mods; it is meant to grow more PS4 tools
+over time.
 
 For plugins it downloads ``/data/GoldHEN/plugins.ini`` into memory, shows
 every plugin (default section + per-game sections) and lets you:
@@ -41,6 +42,7 @@ import argparse
 import concurrent.futures
 import ftplib
 import functools
+import hashlib
 import io
 import json
 import os
@@ -55,6 +57,16 @@ except ImportError as _missing:
         "back end).\nCopy it from the project folder on GitHub "
         "(github.com/Axagt40/PS4manager) and start the app again."
     ) from _missing
+try:
+    import mc_mods
+    import devtools
+except ImportError as _missing_mc:
+    # The Minecraft mod tool's back end ships beside this file too.
+    raise SystemExit(
+        "PS4 Manager cannot start: mc_mods.py is missing.\n"
+        "It belongs in the same folder as ps4_manager.py (the Minecraft mods "
+        "back end).\nCopy it from the project folder and start the app again."
+    ) from _missing_mc
 import platform
 import queue
 import re
@@ -63,7 +75,9 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import traceback
 from dataclasses import dataclass, field, fields
 from datetime import datetime
@@ -132,6 +146,21 @@ except Exception as _exc:  # pragma: no cover
     filedialog = _StubModule("tkinter.filedialog", _exc)
     messagebox = _StubModule("tkinter.messagebox", _exc)
     ttk = _StubModule("tkinter.ttk", _exc)
+
+# Drag & drop is an optional extra, not a requirement.  Tk cannot accept a file
+# dragged out of the file manager on its own, and `tkinterdnd2` is the usual way
+# to get it without a platform-specific helper of our own.  When it is missing
+# the app still runs and still installs packs - the drop area simply says so and
+# points at "Add mods ..." (and offers to install the package, once, with a
+# question first).  Everything below reads DND_OK to tell the two cases apart.
+try:  # pragma: no cover - depends on the machine
+    from tkinterdnd2 import DND_FILES, TkinterDnD  # type: ignore[import-not-found]
+
+    DND_OK = True
+except Exception:  # not installed, or installed for another Python
+    DND_FILES = ""
+    TkinterDnD = None
+    DND_OK = False
 
 
 # ---------------------------------------------------------------------------
@@ -689,6 +718,15 @@ class FtpError(Exception):
     pass
 
 
+# How often an upload is started over before it is reported as failed.  The
+# console's FTP drops a transfer now and then; what must never happen is a
+# short file that nobody notices - see Ps4Ftp.upload().
+UPLOAD_ATTEMPTS = 3
+# How often a package that failed verification is sent again before the app
+# gives up and removes the damaged copy (the "auto repair" in repair_copy()).
+REPAIR_ATTEMPTS = 2
+
+
 def synchronized(method: Callable[..., Any]) -> Callable[..., Any]:
     """Serialize access to the shared FTP connection.
 
@@ -960,8 +998,12 @@ class Ps4Ftp:
             if progress:
                 progress(handle.tell(), total)
 
+        def store() -> None:
+            handle.seek(0)          # a retry must not continue from the old position
+            self._ftp.storbinary(f"STOR {path}", handle, blocksize=65536, callback=push)  # type: ignore[union-attr]
+
         try:
-            self._run(lambda: self._ftp.storbinary(f"STOR {path}", handle, blocksize=65536, callback=push))  # type: ignore[union-attr]
+            self._run(store)
         finally:
             handle.close()
 
@@ -989,17 +1031,287 @@ class Ps4Ftp:
             except FtpError:
                 pass
 
-    def upload(self, local_path: Path, remote_path: str, progress: Optional[Callable[[int, int], None]] = None) -> None:
+    # GoldHEN's FTP server answers SIZE modulo 2**32 for files of 4 GiB and
+    # above (GoldHEN issue #401): a complete 5 GiB upload is reported as about
+    # 945 MiB.  The transfer itself is fine, so a wrapped size must not be
+    # mistaken for a truncated copy - otherwise a multi-gigabyte package is
+    # sent again and again and finally deleted after arriving complete.
+    SIZE_MODULUS = 1 << 32
+
+    @classmethod
+    def size_is_complete(cls, reported: Optional[int], local_size: int) -> bool:
+        """Whether a SIZE reply proves the copy matches the local file.
+
+        GoldHEN returns only the low 32 bits for files of 4 GiB and above, so
+        those are compared modulo 2**32; a negative reply is read the same way.
+        ``None`` (no SIZE answer) counts as complete because the STOR itself
+        already finished - callers that use this to skip an existing file check
+        for ``None`` first.
+        """
+        if reported is None:
+            return True
+        if reported >= local_size:
+            return True
+        if local_size >= cls.SIZE_MODULUS:
+            return (reported & 0xFFFFFFFF) == (local_size & 0xFFFFFFFF)
+        return False
+
+    def upload(self, local_path: Path, remote_path: str,
+               progress: Optional[Callable[[int, int], None]] = None) -> None:
+        """Copy one file over FTP and make sure all of it arrived.
+
+        ``_run`` reconnects and runs the command again after a hiccup.  For a
+        ``STOR`` that used to be wrong: the file handle carried on from where
+        it stopped, so the console received only the tail of the file and the
+        app still reported success.  A package installed from such a file dies
+        part-way with a download error.  So the handle is rewound on every
+        attempt, and the size the console reports afterwards decides whether
+        the upload counts as done.
+
+        The retry lives here rather than in ``_run`` so that every restart is
+        one line in the log naming the file and how far it got, instead of a
+        nameless "FTP hiccup" the user cannot tie to a package.
+        """
+        local_path = Path(local_path)
         total = local_path.stat().st_size
+        attempt = 0
+        while True:
+            attempt += 1
+            if not self.connected:
+                self.connect()          # the console went away; dial again
+            with open(local_path, "rb") as handle:
+                def push(_chunk: bytes) -> None:
+                    if progress:
+                        progress(handle.tell(), total)
+
+                def store() -> None:
+                    handle.seek(0)          # a retry must not continue from the old position
+                    self._ftp.storbinary(  # type: ignore[union-attr]
+                        f"STOR {remote_path}", handle, blocksize=65536, callback=push)
+
+                try:
+                    self._run(store, retry=False)
+                except FtpError as exc:
+                    at = handle.tell()      # how much of the file the transfer got through
+                    if attempt >= UPLOAD_ATTEMPTS:
+                        self._discard_remote(remote_path)
+                        raise FtpError(
+                            f"Sending {local_path.name} failed after {at} of {total} bytes "
+                            f"({fmt_size(at)} of {fmt_size(total)}): {exc}. The incomplete "
+                            "copy was removed from the PS4.") from exc
+                    self._log(
+                        f"{local_path.name}: interrupted after {at} of {total} bytes "
+                        f"({fmt_size(at)} of {fmt_size(total)}) - {exc}; starting the upload "
+                        f"over (attempt {attempt + 1} of {UPLOAD_ATTEMPTS})")
+                    continue
+            # GoldHEN reports a silly size for a few very large files, so "at
+            # least as big as the original" is the test; anything shorter is a
+            # truncated copy and must not pass for a finished upload.  For
+            # files of 4 GiB and above SIZE wraps at 2**32, which
+            # size_is_complete() understands.
+            remote_size = self.size(remote_path)
+            if self.size_is_complete(remote_size, total):
+                if attempt > 1:
+                    self._log(
+                        f"{local_path.name}: complete on the PS4 - {remote_size} of {total} bytes "
+                        f"({fmt_size(remote_size)} of {fmt_size(total)})")
+                elif remote_size is not None and remote_size < total:
+                    self._log(
+                        f"{local_path.name}: the PS4 reports {remote_size} of {total} bytes - "
+                        "GoldHEN truncates retrieved sizes above 4 GiB (issue #401), "
+                        "the upload itself completed")
+                return
+            if attempt >= UPLOAD_ATTEMPTS:
+                self._discard_remote(remote_path)
+                raise FtpError(
+                    f"{local_path.name} arrived on the PS4 short: {remote_size} of {total} bytes "
+                    f"({fmt_size(remote_size)} of {fmt_size(total)}), so the copy was "
+                    "interrupted and was removed from the PS4. Send it again.")
+            self._log(
+                f"{local_path.name}: the PS4 has only {remote_size} of {total} bytes "
+                f"({fmt_size(remote_size)} of {fmt_size(total)}) - the copy was truncated, "
+                f"sending it again (attempt {attempt + 1} of {UPLOAD_ATTEMPTS})")
+
+    HASH_ALGORITHM = "md5"      # what the scene's tools print, and fast enough to stream
+    HASH_CHUNK = 262144
+
+    def hash_remote(self, path: str, algorithm: str = HASH_ALGORITHM,
+                    progress: Optional[Callable[[int, int], None]] = None,
+                    expected_size: Optional[int] = None) -> str:
+        """Read a file back off the console and return its hex digest.
+
+        Nothing is written to disk: the bytes are hashed as they arrive.  A
+        size alone cannot tell a complete package from a damaged one, so this
+        is the only real proof GoldHEN's FTP can give - at the price of reading
+        the file a second time, which costs about one more send.
+
+        The read is restarted from scratch after a hiccup.  Letting ``_run``
+        repeat the transfer with the same digest would hash the first part of
+        the file twice and report a mismatch for a copy that is perfectly
+        fine.  ``expected_size`` is the local file size, so a read that stops
+        early is retried as well; GoldHEN's SIZE cannot be used here for files
+        of 4 GiB and above.
+        """
+        total = expected_size if expected_size is not None else (self.size(path) or 0)
+        attempt = 0
+        while True:
+            attempt += 1
+            digest = hashlib.new(algorithm)
+            read = 0
+
+            def sink(chunk: bytes) -> None:
+                nonlocal read
+                digest.update(chunk)
+                read += len(chunk)
+                if progress:
+                    progress(read, total)
+
+            try:
+                self._run(lambda: self._ftp.retrbinary(  # type: ignore[union-attr]
+                    f"RETR {path}", sink, blocksize=self.HASH_CHUNK), retry=False)
+            except FtpError as exc:
+                if attempt >= UPLOAD_ATTEMPTS:
+                    raise FtpError(
+                        f"Could not read {path} back for the hash check after "
+                        f"{attempt} attempts: {exc}") from exc
+                self._log(f"Reading {path} back was interrupted after {read} of {total} bytes "
+                          f"- {exc}; starting the hash over (attempt {attempt + 1} of "
+                          f"{UPLOAD_ATTEMPTS})")
+                if not self.connected:
+                    self.connect()
+                continue
+            if total and read < total:
+                if attempt >= UPLOAD_ATTEMPTS:
+                    raise FtpError(
+                        f"Reading {path} back kept stopping short: {read} of {total} bytes")
+                self._log(f"Reading {path} back stopped after {read} of {total} bytes - "
+                          f"starting the hash over (attempt {attempt + 1} of {UPLOAD_ATTEMPTS})")
+                continue
+            return digest.hexdigest()
+
+    @staticmethod
+    def hash_local(local_path: Path, algorithm: str = HASH_ALGORITHM,
+                   progress: Optional[Callable[[int, int], None]] = None) -> str:
+        """The same digest, computed from the file on this PC."""
+        local_path = Path(local_path)
+        digest = hashlib.new(algorithm)
+        total = local_path.stat().st_size
+        read = 0
         with open(local_path, "rb") as handle:
-            self._run(
-                lambda: self._ftp.storbinary(  # type: ignore[union-attr]
-                    f"STOR {remote_path}",
-                    handle,
-                    blocksize=65536,
-                    callback=(lambda chunk: progress(handle.tell(), total)) if progress else None,
-                )
-            )
+            while True:
+                chunk = handle.read(Ps4Ftp.HASH_CHUNK)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                read += len(chunk)
+                if progress:
+                    progress(read, total)
+        return digest.hexdigest()
+
+    def verify_copy(self, local_path: Path, remote_path: str, deep: bool = False,
+                    progress: Optional[Callable[[int, int], None]] = None) -> Tuple[bool, str]:
+        """Check that what the console stored is the whole local file.
+
+        Two steps.  The size is always compared: it is cheap, and it is what
+        catches the truncated copies an interrupted FTP send leaves behind.
+        GoldHEN reports a silly size for a few very large files, so "at least as
+        big as the original" counts as intact while anything shorter does not.
+
+        ``deep=True`` then reads the file back with :meth:`hash_remote` and
+        compares its digest with :meth:`hash_local`, which also proves the bytes
+        are right - a same-size but damaged copy passes the size test and fails
+        this one.  That costs a second pass over the network, so callers that
+        merely skip a file already on the console keep it off.
+
+        Returns ``(ok, text)`` with byte counts either way and never raises, so
+        a caller can log the result.
+        """
+        local_path = Path(local_path)
+        try:
+            total = local_path.stat().st_size
+        except OSError as exc:
+            return False, f"{local_path.name}: cannot read the local file ({exc})"
+        remote_size = self.size(remote_path)
+        if remote_size is None:
+            return False, f"{local_path.name}: the PS4 did not report a size"
+        if not self.size_is_complete(remote_size, total):
+            return False, (f"{local_path.name}: only {remote_size} of {total} bytes "
+                           f"({fmt_size(remote_size)} of {fmt_size(total)}), so it is incomplete")
+        if not deep:
+            return True, (f"{local_path.name}: {remote_size} of {total} bytes "
+                          f"({fmt_size(remote_size)} of {fmt_size(total)})")
+        try:
+            local_digest = self.hash_local(local_path)
+            remote_digest = self.hash_remote(remote_path, progress=progress,
+                                              expected_size=total)
+        except (FtpError, OSError) as exc:
+            return False, f"{local_path.name}: could not be read back for the hash check ({exc})"
+        if local_digest != remote_digest:
+            return False, (f"{local_path.name}: the bytes on the PS4 do not match - hash "
+                           f"{remote_digest[:12]} there, {local_digest[:12]} here "
+                           f"({remote_size} bytes read back)")
+        return True, (f"{local_path.name}: {remote_size} of {total} bytes "
+                      f"({fmt_size(remote_size)} of {fmt_size(total)}), hash {remote_digest[:12]} - "
+                      "verified byte for byte")
+
+    def _discard_remote(self, remote_path: str) -> bool:
+        """Best-effort delete of a file on the console; True when it is gone.
+
+        Used for damaged packages: one must never be left in the package folder,
+        where the console's installer would pick it up and fail part-way through.
+        """
+        try:
+            self.delete(remote_path)
+        except FtpError:
+            return False
+        self._log(f"Removed {remote_path} from the PS4")
+        return True
+
+    def repair_copy(self, local_path: Path, remote_path: str, attempts: int = REPAIR_ATTEMPTS,
+                    progress: Optional[Callable[[int, int], None]] = None
+                    ) -> Tuple[bool, str, bool]:
+        """Verify a copy and put it right again when it is damaged - auto repair.
+
+        The small problems a flaky FTP leaves behind are fixed on the spot: a
+        copy that arrived short, or one whose bytes do not match, is removed from
+        the console, sent again and checked again.  ``attempts`` bounds that.
+
+        When even that does not verify, the damaged copy is taken away again (so
+        the installer cannot trip over it) and ``False`` is returned with the
+        reason.  Nothing here touches the local file.
+
+        Returns ``(ok, text, repaired)``; ``repaired`` says the copy had to be
+        fixed, ``text`` is the one-line, byte-counted wording the log uses.
+        """
+        local_path = Path(local_path)
+        name = local_path.name
+
+        def detail_of(message: str) -> str:
+            """verify_copy() already starts with the file name - do not say it twice."""
+            prefix = f"{name}: "
+            return message[len(prefix):] if message.startswith(prefix) else message
+
+        ok, text = self.verify_copy(local_path, remote_path, deep=True, progress=progress)
+        if ok:
+            return True, text, False
+        self._log(f"{name}: {detail_of(text)} - repairing it automatically")
+        for attempt in range(1, max(1, int(attempts)) + 1):
+            # remove the damaged file first: a re-STOR can otherwise leave a
+            # stale tail behind when the console refuses to shrink a file
+            self._discard_remote(remote_path)
+            try:
+                self.upload(local_path, remote_path, progress=progress)
+            except FtpError as exc:
+                self._log(f"{name}: repair attempt {attempt} failed: {exc}")
+                continue
+            ok, text = self.verify_copy(local_path, remote_path, deep=True, progress=progress)
+            if ok:
+                self._log(f"{name}: repaired - {detail_of(text)}")
+                return True, f"{name}: repaired on the PS4 ({detail_of(text)})", True
+            self._log(f"{name}: repair attempt {attempt} did not verify: {detail_of(text)}")
+        self._discard_remote(remote_path)
+        return False, (f"{name}: could not be repaired after {attempts} attempt(s) and was "
+                       f"removed from the PS4 ({detail_of(text)})"), False
 
     def download(self, remote_path: str, local_path: Path, progress: Optional[Callable[[int, int], None]] = None) -> None:
         tmp = local_path.with_suffix(local_path.suffix + ".part")
@@ -1322,6 +1634,14 @@ class Config:
     auto_apply: bool = True
     keep_backups: int = 25
     pkg_dir: str = pkg_manager.DEFAULT_PKG_DIR
+    # The folder on the console that holds the Roberix launcher's Minecraft
+    # Java instances (/data/orbis-jdk/launcher/instances). Each instance's own
+    # game/mods folder is found under it; a folder picked by hand is saved here
+    # and always wins over the default.
+    mc_instance_root: str = mc_mods.INSTANCE_ROOT
+    # Which instance is active, by its folder name. Empty means the first one
+    # the launcher has, which is what a single-instance console wants.
+    mc_instance: str = ""
     # GoldHEN's payload server. An address here is the opt-in: the manager then
     # connects to it together with FTP, and an empty address leaves it alone.
     payloader_host: str = ""
@@ -1334,6 +1654,14 @@ class Config:
     notify_on_connect: bool = False
     window_geometry: str = ""
     recent_hosts: List[str] = field(default_factory=list)
+    # Homebrew dev page: where the OpenOrbis toolchain, an LLVM build and any
+    # extra shared libraries (libssl1.1 / libtinfo5) live, plus the project
+    # folder that is built into a .pkg and the payload sent last.
+    dev_toolchain: str = ""
+    dev_clang_bin: str = ""
+    dev_libs_dir: str = ""
+    dev_project: str = ""
+    dev_payload: str = ""
 
     @classmethod
     def load(cls, path: Optional[Path] = None) -> "Config":
@@ -1649,6 +1977,11 @@ class CButton(tk.Canvas):
             self._command()
 
     # -- api --------------------------------------------------------------
+    def set_variant(self, variant: str) -> None:
+        if variant != self._variant:
+            self._variant = variant
+            self._draw()
+
     def set_text(self, text: str) -> None:
         if text == self._text:
             return
@@ -3017,6 +3350,435 @@ class FilesView(tk.Frame):
         self.app.set_status("Folder path copied.", "good")
 
 
+class MinecraftView(tk.Frame):
+    """Minecraft: Java Edition mods - drop a mod, it lands in the instance.
+
+    The console plays Java Edition through the Roberix launcher, which keeps
+    each instance in /data/orbis-jdk/launcher/instances/<id>/game/. That game
+    folder is what a PC launcher calls .minecraft, so its ``mods/`` folder is
+    where Fabric, Quilt, Forge and NeoForge look for jars - and its
+    ``shaderpacks/`` folder is where Iris (or OptiFine) looks for shaders.
+
+    The page reads what was dropped instead of trusting the file name: a jar is
+    a mod, a shader pack is the one with a ``shaders/`` folder in it, and a zip,
+    .mrpack, rar or 7z is unpacked so every jar inside goes in. One drop can
+    hold any mix of them.
+    """
+
+    DROP_TITLE = "Drop a mod here — .jar, .zip, .mrpack, .rar, .7z or a folder"
+    DROP_HINT = ("A mod .jar goes into the instance's mods/ folder, a shader pack into "
+                 "shaderpacks/. Archives and .mrpack modpacks are unpacked and every jar "
+                 "inside is used, so nothing has to be opened by hand.")
+
+    def __init__(self, app, master) -> None:
+        super().__init__(master, bg=Theme.bg)
+        self.app = app
+        self.mods: List[mc_mods.RemoteMod] = []
+        self.instances: List[mc_mods.Instance] = []
+        self._rows: Dict[str, mc_mods.RemoteMod] = {}
+        self.kind = "all"
+        self.kind_buttons: Dict[str, CButton] = {}
+
+        head = tk.Frame(self, bg=Theme.bg)
+        head.pack(fill="x", padx=24, pady=(20, 0))
+        right = tk.Frame(head, bg=Theme.bg)
+        right.pack(side="right")
+        CButton(right, "Change instances folder ...", command=self.app.mc_choose_instance_root,
+                bg=Theme.bg).pack(side="right", padx=(8, 0))
+        CButton(right, "Reload mods", command=self.app.mc_refresh_async,
+                bg=Theme.bg).pack(side="right")
+
+        left = tk.Frame(head, bg=Theme.bg)
+        left.pack(side="left")
+        tk.Label(left, text="Minecraft Java mods", bg=Theme.bg, fg=Theme.text,
+                 font=Theme.font_h1).pack(anchor="w")
+        self.subtitle = tk.Label(left, text="", bg=Theme.bg, fg=Theme.muted, font=Theme.font_small)
+        self.subtitle.pack(anchor="w", pady=(2, 0))
+
+        # which instance the mods go into
+        picker = tk.Frame(self, bg=Theme.bg)
+        picker.pack(fill="x", padx=24, pady=(10, 0))
+        tk.Label(picker, text="Instance", bg=Theme.bg, fg=Theme.muted,
+                 font=Theme.font_small).pack(side="left", padx=(0, 8))
+        self.instance_var = tk.StringVar()
+        self.instance_box = ttk.Combobox(picker, textvariable=self.instance_var,
+                                         state="readonly", width=52)
+        self.instance_box.pack(side="left", ipady=3)
+        self.instance_box.bind("<<ComboboxSelected>>", self._on_instance_picked)
+        self.instance_note = tk.Label(picker, text="", bg=Theme.bg, fg=Theme.muted,
+                                      font=Theme.font_small)
+        self.instance_note.pack(side="left", padx=(10, 0))
+
+        # the drop area - the one control the whole page is built around
+        self.drop = tk.Frame(self, bg=Theme.surface2, highlightthickness=1,
+                             highlightbackground=Theme.border, height=104)
+        self.drop.pack(fill="x", padx=24, pady=(12, 0))
+        self.drop.pack_propagate(False)
+        drop_text = tk.Frame(self.drop, bg=Theme.surface2)
+        drop_text.pack(side="left", padx=18, pady=14)
+        self.drop_title = tk.Label(
+            drop_text, text=self.DROP_TITLE, bg=Theme.surface2,
+            fg=Theme.text, font=Theme.font_h2, anchor="w")
+        self.drop_title.pack(anchor="w")
+        self.drop_hint = tk.Label(
+            drop_text, text=self.DROP_HINT,
+            bg=Theme.surface2, fg=Theme.muted, font=Theme.font_small, justify="left", anchor="w",
+            wraplength=520)
+        self.drop_hint.pack(anchor="w", pady=(3, 0))
+        self.drop_actions = tk.Frame(self.drop, bg=Theme.surface2)
+        self.drop_actions.pack(side="right", padx=18)
+        CButton(self.drop_actions, "+  Add mods ...", command=self.add_mods, variant="primary",
+                bg=Theme.surface2).pack(side="right")
+
+        actions = tk.Frame(self, bg=Theme.bg)
+        actions.pack(fill="x", padx=24, pady=(10, 8))
+        CButton(actions, "Add a folder ...", command=self.add_folder).pack(side="left")
+        self.toggle_button = CButton(actions, "Enable / Disable", command=self.toggle_selected)
+        self.toggle_button.pack(side="left", padx=(8, 0))
+        CButton(actions, "Remove", command=self.remove_selected, variant="danger").pack(
+            side="left", padx=(8, 0))
+        CButton(actions, "Download", command=self.download_selected).pack(side="left", padx=(8, 0))
+        CButton(actions, "Show in file browser", command=self.show_selected,
+                variant="ghost").pack(side="right")
+
+        # filter row: a search box plus one chip per state
+        flt = tk.Frame(self, bg=Theme.bg)
+        flt.pack(fill="x", padx=24, pady=(0, 8))
+        tk.Label(flt, text="Find", bg=Theme.bg, fg=Theme.muted,
+                 font=Theme.font_small).pack(side="left", padx=(0, 8))
+        self.var_search = tk.StringVar()
+        self.search_entry = make_entry(flt, self.var_search, width=28)
+        self.search_entry.pack(side="left", ipady=4)
+        self.var_search.trace_add("write", lambda *_a: self.rebuild())
+        self.search_entry.bind("<Escape>", lambda _e: self.clear_filter())
+        for key, text in (("all", "All"), ("on", "Enabled"), ("off", "Disabled")):
+            button = CButton(flt, text, command=lambda k=key: self.set_kind(k),
+                             variant="ghost", height=30, padx=12)
+            button.pack(side="left", padx=(8, 0))
+            self.kind_buttons[key] = button
+
+        body = tk.Frame(self, bg=Theme.surface, highlightthickness=1, highlightbackground=Theme.border)
+        body.pack(fill="both", expand=True, padx=24, pady=(0, 6))
+        self.tree = ttk.Treeview(body, columns=("version", "loader", "size", "file"),
+                                 show="tree headings", selectmode="extended")
+        self.tree.heading("#0", text="Mod", anchor="w")
+        self.tree.heading("version", text="Version", anchor="w")
+        self.tree.heading("loader", text="Loader", anchor="w")
+        self.tree.heading("size", text="Size", anchor="w")
+        self.tree.heading("file", text="File in mods/", anchor="w")
+        self.tree.column("#0", width=280, minwidth=180, stretch=True)
+        self.tree.column("version", width=90, minwidth=60, stretch=False)
+        self.tree.column("loader", width=90, minwidth=60, stretch=False)
+        self.tree.column("size", width=80, minwidth=60, stretch=False)
+        self.tree.column("file", width=300, minwidth=160, stretch=True)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        scroll.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.tag_configure("section", foreground=Theme.text_dim, font=Theme.font_bold)
+        self.tree.tag_configure("on", foreground=Theme.text)
+        self.tree.tag_configure("off", foreground=Theme.muted)
+        self.tree.tag_configure("empty", foreground=Theme.muted)
+        self.tree.bind("<Double-1>", self._on_double_click)
+        self.tree.bind("<Button-3>", self._on_right_click)
+        self.tree.bind("<Delete>", lambda _e: self.remove_selected())
+        self.tree.bind("<Control-v>", self._paste_paths)
+        self.tree.bind("<Control-V>", self._paste_paths)
+        self.tree.bind("<Control-f>", self.focus_search)
+        self.bind("<Control-f>", self.focus_search)
+
+        self.menu = tk.Menu(self, tearoff=0, bg=Theme.surface2, fg=Theme.text,
+                            activebackground=Theme.accent, activeforeground="#ffffff",
+                            bd=0, font=Theme.font_ui)
+        self.menu.add_command(label="Enable / disable", command=self.toggle_selected)
+        self.menu.add_command(label="Download to this PC", command=self.download_selected)
+        self.menu.add_command(label="Show in the file browser", command=self.show_selected)
+        self.menu.add_command(label="Copy path", command=self.copy_selected_path)
+        self.menu.add_separator()
+        self.menu.add_command(label="Remove from the PS4", command=self.remove_selected)
+
+        self.footer = tk.Label(self, text="", bg=Theme.bg, fg=Theme.muted, font=Theme.font_small,
+                               justify="left", anchor="w")
+        self.footer.pack(fill="x", padx=24, pady=(0, 14))
+
+        self._wire_drag_and_drop()
+        self.set_kind("all")
+
+    # -- instances ---------------------------------------------------------
+    def set_instances(self, instances: List[mc_mods.Instance], active_id: str = "") -> None:
+        self.instances = list(instances or [])
+        labels = [instance.label for instance in self.instances]
+        self.instance_box.configure(values=labels)
+        active = next((i for i in self.instances if i.id == active_id), None)
+        if active is None and self.instances:
+            active = self.instances[0]
+        self.instance_var.set(active.label if active else "")
+        self.instance_note.configure(
+            text=(active.mods if active else "no instance in the launcher yet"))
+
+    def _on_instance_picked(self, _event=None) -> None:
+        index = self.instance_box.current()
+        if 0 <= index < len(self.instances):
+            self.app.mc_select_instance(self.instances[index].id)
+
+    def active_instance(self) -> Optional[mc_mods.Instance]:
+        index = self.instance_box.current()
+        if 0 <= index < len(self.instances):
+            return self.instances[index]
+        return None
+
+    # -- drag & drop -------------------------------------------------------
+    def _wire_drag_and_drop(self) -> None:
+        """Accept drops when tkinterdnd2 is there; say so plainly when it is not."""
+        if not DND_OK:
+            self.drop_hint.configure(
+                text="Drag & drop needs the optional “tkinterdnd2” package, which is not installed. "
+                     "“Add mods ...” does exactly the same - or install it once with the button on "
+                     "the right.")
+            CButton(self.drop_actions, "Set up drag & drop", command=self.app.install_dnd_support,
+                    bg=Theme.surface2, height=30).pack(side="right", padx=(8, 0))
+            return
+        for widget in (self, self.drop, self.tree):
+            try:
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<DropEnter>>", self._on_drop_enter)
+                widget.dnd_bind("<<DropLeave>>", self._on_drop_leave)
+                widget.dnd_bind("<<Drop>>", self._on_drop)
+            except Exception:
+                # a widget without dnd support must not break the page
+                continue
+
+    def _on_drop_enter(self, event=None):
+        self.drop.configure(highlightbackground=Theme.accent, highlightthickness=2)
+        self.drop_title.configure(text="Release to install it on the PS4", fg=Theme.accent_hi)
+        return getattr(event, "action", "copy")
+
+    def _on_drop_leave(self, event=None):
+        self._reset_drop_look()
+        return getattr(event, "action", "copy")
+
+    def _reset_drop_look(self) -> None:
+        try:
+            self.drop.configure(highlightbackground=Theme.border, highlightthickness=1)
+            self.drop_title.configure(text=self.DROP_TITLE, fg=Theme.text)
+        except Exception:
+            pass
+
+    def _on_drop(self, event=None):
+        raw = getattr(event, "data", "") or ""
+        self._reset_drop_look()
+        try:
+            paths = [Path(p) for p in self.tk.splitlist(raw)]
+        except Exception:
+            paths = [Path(str(raw).strip("{} "))]
+        self.app.mc_install_paths(paths)
+        return getattr(event, "action", "copy")
+
+    def _paste_paths(self, _event=None):
+        """Ctrl+V a file copied in the file manager - the no-dnd fallback."""
+        try:
+            raw = self.clipboard_get()
+        except Exception:
+            self.app.set_status("The clipboard holds no file path.", "warn")
+            return "break"
+        paths: List[Path] = []
+        for line in str(raw).replace("\r", "\n").split("\n"):
+            text = line.strip().strip("{}'\"")
+            if text.startswith("file://"):
+                text = text[len("file://"):]
+            if len(text) > 2 and text[1] == ":" and text[2] in "\\/":   # C:\\ path
+                text = text.replace("\\", "/")
+            if text and Path(text).exists():
+                paths.append(Path(text))
+        if not paths:
+            self.app.set_status("Copy a mod file in your file manager first, then press Ctrl+V here.",
+                                "warn")
+        else:
+            self.app.mc_install_paths(paths)
+        return "break"
+
+    # -- filter ------------------------------------------------------------
+    def filtering(self) -> bool:
+        return bool(self.var_search.get().strip()) or self.kind != "all"
+
+    def matches(self, mod: mc_mods.RemoteMod) -> bool:
+        """Does a mod pass the state chip and the search box (all words must match)."""
+        if self.kind == "on" and not mod.enabled:
+            return False
+        if self.kind == "off" and mod.enabled:
+            return False
+        words = self.var_search.get().strip().lower().split()
+        if not words:
+            return True
+        haystack = " ".join((mod.title, mod.version, mod.loader, mod.file, mod.path)).lower()
+        return all(word in haystack for word in words)
+
+    def set_kind(self, kind: str) -> None:
+        self.kind = kind
+        for key, button in self.kind_buttons.items():
+            button.set_variant("primary" if key == kind else "ghost")
+        self.rebuild()
+
+    def clear_filter(self) -> str:
+        self.var_search.set("")
+        self.set_kind("all")
+        return "break"
+
+    def focus_search(self, _event=None) -> str:
+        self.search_entry.focus_set()
+        self.search_entry.select_range(0, "end")
+        return "break"
+
+    # -- rendering ---------------------------------------------------------
+    def rebuild(self) -> None:
+        tree = self.tree
+        tree.delete(*tree.get_children())
+        self._rows.clear()
+        filtering = self.filtering()
+        shown = 0
+        for key, label, wanted in (("on", "Enabled", True), ("off", "Disabled", False)):
+            known = [m for m in self.mods if m.enabled is wanted]
+            group = [m for m in known if self.matches(m)]
+            if filtering and not group:
+                continue                 # an empty group is noise while filtering
+            gid = f"grp::{key}"
+            count = (f"{len(group)} of {len(known)}" if filtering else
+                     f"{len(known)} mod{'s' if len(known) != 1 else ''}")
+            tree.insert("", "end", iid=gid, text=f"  {label}",
+                        values=(count, "", "", ""), open=True, tags=("section",))
+            if not group:
+                tree.insert(gid, "end", iid=f"none::{key}",
+                            text="   (none yet — drop a mod above, or press “Add mods ...”)",
+                            values=("", "", "", ""), tags=("empty",))
+                continue
+            for index, mod in enumerate(group):
+                iid = f"mod::{key}::{index}"
+                tree.insert(gid, "end", iid=iid, text="   " + mod.title,
+                            values=(mod.version or "-", mc_mods.loader_label(mod.loader),
+                                    mc_mods.human_size(mod.size), mod.file),
+                            tags=("on" if mod.enabled else "off",))
+                self._rows[iid] = mod
+                shown += 1
+        if filtering and not shown:
+            needle = self.var_search.get().strip()
+            what = f"“{needle}”" if needle else "this state"
+            tree.insert("", "end", iid="nomatch",
+                        text=f"   No mod matches {what} — press Esc or “All” to see them all",
+                        values=("", "", "", ""), tags=("empty",))
+        self.update_footer()
+
+    def update_footer(self) -> None:
+        enabled = sum(1 for m in self.mods if m.enabled)
+        disabled = len(self.mods) - enabled
+        parts = []
+        if self.filtering():
+            parts.append(f"showing {sum(1 for m in self.mods if self.matches(m))} of "
+                         f"{len(self.mods)}")
+        else:
+            parts.append(f"{len(self.mods)} mod{'s' if len(self.mods) != 1 else ''}")
+        parts += [f"{enabled} enabled", f"{disabled} disabled"]
+        parts.append("restart the instance in the launcher after adding one")
+        self.footer.configure(text="   ·   ".join(parts))
+        active = self.active_instance()
+        where = active.mods if active else "the instance's mods folder"
+        self.subtitle.configure(
+            text=f"{where}   ·   " + ("not connected" if self.app.ftp is None else
+                                       str(self.app.config.host)))
+        if self.app.ftp is None:
+            self.drop_hint.configure(
+                text="Connect to your PS4 first - mods are copied straight onto it over FTP.")
+        elif not active:
+            self.drop_hint.configure(
+                text="Make an instance in the Roberix launcher first: Instances → New instance → "
+                     "pick a Minecraft version → pick Fabric → Create, then start it once so it "
+                     "downloads its files. That instance is the folder mods are copied into; then "
+                     "press “Reload mods” here.")
+        elif DND_OK:
+            self.drop_hint.configure(text=self.DROP_HINT)
+
+    # -- interactions ------------------------------------------------------
+    def selected_mods(self) -> List[mc_mods.RemoteMod]:
+        return [self._rows[iid] for iid in self.tree.selection() if iid in self._rows]
+
+    def _on_double_click(self, _event=None) -> str:
+        if self.selected_mods():
+            self.toggle_selected()
+        return ""
+
+    def _on_right_click(self, event) -> None:
+        iid = self.tree.identify_row(event.y)
+        if not iid or iid not in self._rows:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+        try:
+            self.menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.menu.grab_release()
+
+    def add_mods(self) -> None:
+        if self.app.ftp is None:
+            self.app.set_status("Connect to your PS4 first - mods are copied straight onto it.",
+                                "warn")
+            return
+        paths = filedialog.askopenfilenames(
+            parent=self, title="Choose Minecraft Java mods or a modpack",
+            filetypes=mc_mods.TKDND_FILETYPES)
+        if paths:
+            self.app.mc_install_paths([Path(p) for p in paths])
+
+    def add_folder(self) -> None:
+        if self.app.ftp is None:
+            self.app.set_status("Connect to your PS4 first - mods are copied straight onto it.",
+                                "warn")
+            return
+        folder = filedialog.askdirectory(
+            parent=self, title="Choose a mod folder, a mods/ folder or a shader pack")
+        if folder:
+            self.app.mc_install_paths([Path(folder)])
+
+    def toggle_selected(self) -> None:
+        mods = self.selected_mods()
+        if not mods:
+            self.app.set_status("Select a mod to enable or disable.", "warn")
+            return
+        wanted = not mods[0].enabled
+        self.app.mc_toggle_mods(mods, wanted)
+
+    def remove_selected(self) -> None:
+        mods = self.selected_mods()
+        if not mods:
+            self.app.set_status("Select one or more mods to remove.", "warn")
+            return
+        self.app.mc_remove_mods(mods)
+
+    def download_selected(self) -> None:
+        mods = self.selected_mods()
+        if not mods:
+            self.app.set_status("Select a mod to download.", "warn")
+            return
+        self.app.mc_download_mods(mods)
+
+    def show_selected(self) -> None:
+        mods = self.selected_mods()
+        if not mods:
+            self.app.set_status("Select a mod first.", "warn")
+            return
+        self.app.mc_show_mods(mods)
+
+    def copy_selected_path(self) -> None:
+        mods = self.selected_mods()
+        if not mods:
+            return
+        self.clipboard_clear()
+        self.clipboard_append("\n".join(m.path for m in mods))
+        self.app.set_status("Path copied to the clipboard.", "good")
+
+    def on_shown(self) -> None:
+        self.rebuild()
+        self.app.mc_refresh_async(quiet=bool(self.mods))
+
+
 class _TextPrompt(ModalDialog):
     def __init__(self, app, title: str, label: str, initial: str = "") -> None:
         super().__init__(app, title, 420, 190)
@@ -3122,6 +3884,17 @@ class PkgManagerView(tk.Frame):
     """
 
     POLL_MS = 1500
+    # The console's installer service is the app the user started on the PS4, and
+    # the console suspends a background app. When that happens the task simply
+    # stops moving - no error, no state change - so a transfer would sit at 43 %
+    # forever. One notice after this long without a change is enough to point at
+    # the real cause instead of showing a progress bar that never ends.
+    STALL_SECONDS = 45.0
+    POLL_FAILURES_BEFORE_WARNING = 3
+    # How long a finished download may take to turn into an installed title on
+    # a console whose copy counter is stuck at 100 before the app gives up on
+    # confirming it (the copy is usually a second or two).
+    FINISH_SECONDS = 120.0
 
     def __init__(self, app, master) -> None:
         super().__init__(master, bg=Theme.bg)
@@ -3132,6 +3905,12 @@ class PkgManagerView(tk.Frame):
         self.local_pkg: Optional[Path] = None
         self._poll_id: Optional[str] = None
         self._checked = False
+        # stall detection for a suspended Remote Package Installer
+        self._last_state = ""
+        self._last_percent = -1.0
+        self._last_change = 0.0
+        self._stall_noticed = False
+        self._poll_failures = 0
         # The installer payload is pushed at most once per session: GoldHEN's
         # BinLoader takes a single connection, so a second push would only
         # disturb whatever else is using it.
@@ -3219,12 +3998,15 @@ class PkgManagerView(tk.Frame):
         # -- package files on the console -----------------------------------
         files = self._card(inner, "Packages on the PS4",
                            "Files that live on the console, so a package can be installed later without "
-                           "the PC, or kept as a backup of what you sent.")
+                           "the PC, or kept as a backup of what you sent. Anything in this folder can be "
+                           "installed on the PS4 itself with GoldHEN's package installer.")
         self.console_tree = self._tree(files, (("size", "Size", 110), ("where", "Folder", 240)))
         row = tk.Frame(files, bg=Theme.surface)
         row.pack(fill="x", padx=14, pady=(10, 12))
         CButton(row, "Send a .pkg ...", command=self.send_pkgs_to_console, variant="primary",
                 bg=Theme.surface).pack(side="left")
+        CButton(row, "Send a folder ...", command=self.send_pkg_folder, bg=Theme.surface).pack(
+            side="left", padx=(8, 0))
         CButton(row, "Delete from PS4", command=self.delete_console_pkgs, variant="danger",
                 bg=Theme.surface).pack(side="left", padx=(8, 0))
         CButton(row, "Refresh", command=self.refresh_console_pkgs, bg=Theme.surface).pack(side="left", padx=(8, 0))
@@ -3357,15 +4139,31 @@ class PkgManagerView(tk.Frame):
         self.service_label.configure(text="Looking for the installer service on "
                                           f"{installer.host}:{installer.port} ...", fg=Theme.text_dim)
 
-        def work() -> Tuple[bool, str]:
+        def work() -> pkg_manager.ServiceCheck:
             # bg_log, not self.log: Tk may only be touched from the UI thread
             return pkg_manager.ensure_installer_running(
                 installer, payload=payload,
                 push=lambda path: push_installer_payload(self.app.config, path, logger=self.bg_log),
                 logger=self.bg_log)
 
-        def done(result: Tuple[bool, str]) -> None:
-            ready, message = result
+        def done(status: pkg_manager.ServiceCheck) -> None:
+            if status.busy:
+                # The port is open and something accepted the connection, it
+                # just did not reply in time: Remote Package Installer handles
+                # one request at a time, so this is a console mid-transfer -
+                # not a missing service, and not an error.
+                self.installer = installer
+                self.service_pill.set("Installer busy", Theme.warn)
+                self.service_label.configure(
+                    text=f"{status.message}  Press \"Check console\" again once the current "
+                         "transfer has finished.", fg=Theme.warn)
+                self.uninstall_button.set_enabled(False)
+                self.apps_hint.configure(text="Uninstalling needs the installer service.")
+                self.app.log(status.message)
+                if not quiet:
+                    self.app.set_status(status.message, "warn")
+                return
+            ready, message = status.ready, status.message
             if not ready:
                 self.installer = None
                 self.warn_no_service(message, announce=not quiet)   # logs the reason
@@ -3429,24 +4227,70 @@ class PkgManagerView(tk.Frame):
         def start() -> None:
             self.installer = installer
             self.app.begin_busy("Asking the PS4 to download the package ...")
+            held: dict = {}
 
             def work() -> pkg_manager.InstallTask:
                 if pkg_manager.looks_like_manifest(url):
                     return installer.install_manifest(url)
-                return installer.install_direct([url])
+                try:
+                    return installer.install_direct([url])
+                except pkg_manager.InstallerError as exc:
+                    if "parameter 'packages'" not in str(exc):
+                        raise
+                    # this console build will not take the link itself, only a
+                    # plain http one it can reach: fetch it here and stream it
+                    self.app.bg_log("The console refused the link - downloading "
+                                    "it on this PC and streaming it instead.")
+                    server, task = self.serve_download(installer, url)
+                    held["server"] = server
+                    return task
 
             def done(task: pkg_manager.InstallTask) -> None:
                 self.app.end_busy()
-                self.start_tracking(task, source=url)
+                if held.get("server") is not None:
+                    self.server = held["server"]
+                self.start_tracking(task, source=url,
+                                    title_id=pkg_manager.title_id_from_name(url) or "")
 
             def failed(exc: BaseException) -> None:
                 self.app.end_busy()
+                if held.get("server") is not None and not isinstance(exc, pkg_manager.InstallerBusy):
+                    held["server"].stop()
                 self.install_failed(exc)
 
             self.app.worker.submit(work, done, failed, name="pkg-install-link")
 
         # the service is started for us here when it is missing - see ensure_service
         self.ensure_service(installer, then=start)
+
+    def serve_download(self, installer: pkg_manager.RemoteInstaller,
+                       url: str) -> tuple:
+        """Download a link here and serve it to the console over plain http.
+
+        Returns the started :class:`pkg_manager.LocalPkgServer` (the caller keeps
+        it alive while the console downloads) and the console's install task.
+        """
+        ip = pkg_manager.local_ip_for(installer.host)
+        if not ip:
+            raise pkg_manager.InstallerError(
+                "This PC has no network route to the console - is the LAN up?")
+        name = Path(url.split("?")[0]).name or "package.pkg"
+        if not name.lower().endswith(".pkg"):
+            name = "package.pkg"
+        target = Path(tempfile.gettempdir()) / "ps4_manager_pkg" / name
+        self.app.log(f"Downloading {url} on this PC ...")
+        pkg_manager.download_to_pc(url, target)
+        self.app.log(f"Downloaded {name} ({fmt_size(target.stat().st_size)}).")
+        server = pkg_manager.LocalPkgServer([target], ip, allow_from=installer.host,
+                                            logger=self.bg_log)
+        server.start()
+        try:
+            task = installer.install_direct(server.urls())
+        except BaseException:
+            server.stop()
+            raise
+        self.app.log("Serving " + ", ".join(server.urls()))
+        return server, task
 
     def install_from_pc(self) -> None:
         path = self.local_pkg
@@ -3482,11 +4326,20 @@ class PkgManagerView(tk.Frame):
             def done(task: pkg_manager.InstallTask) -> None:
                 self.app.end_busy()
                 self.server = server
-                self.start_tracking(task, source=f"{path.name} via {ip}:{server.port}")
+                self.start_tracking(task, source=f"{path.name} via {ip}:{server.port}",
+                                    title_id=(pkg_manager.title_id_from_pkg(path)
+                                              or pkg_manager.title_id_from_name(path.name) or ""))
 
             def failed(exc: BaseException) -> None:
                 self.app.end_busy()
-                server.stop()
+                if isinstance(exc, pkg_manager.InstallerBusy):
+                    # The console may well have registered the download and be
+                    # fetching from this server right now - taking the server
+                    # down here is what would turn a slow answer into a broken
+                    # install, so it stays up until the page is left.
+                    self.server = server
+                else:
+                    server.stop()
                 self.install_failed(exc)
 
             self.app.worker.submit(work, done, failed, name="pkg-install-local")
@@ -3515,14 +4368,55 @@ class PkgManagerView(tk.Frame):
                                 "one-time install.", "warn")
 
     def install_failed(self, exc: BaseException) -> None:
+        # A request the service did not answer in time is not a failed install:
+        # by the time the client gives up the console may already be fetching
+        # the package. Say that instead of calling the service missing.
+        if isinstance(exc, pkg_manager.InstallerBusy):
+            self.app.log(f"Install request not answered: {exc}")
+            self.app.set_status(
+                "The console did not answer the install request in time. Remote Package Installer is "
+                "running but busy - it may have started the install anyway; check the PS4's "
+                "notifications and press Refresh in \"Installed on the PS4\" in a minute.", "warn")
+            self.progress_label.configure(text="No answer - the console may still be installing.",
+                                          fg=Theme.warn)
+            self.stop_button.set_enabled(False)
+            return
+        if isinstance(exc, pkg_manager.InstallerUnavailable):
+            self.progress_label.configure(text="Not started - the service is not running.", fg=Theme.warn)
+            self.stop_button.set_enabled(False)
+            self.warn_no_service(str(exc))      # logs the reason and points at the setup
+            return
+        if isinstance(exc, pkg_manager.InstallerPrerequisiteError):
+            # The console never reached this PC's package server, so the file,
+            # the URL and the installer are all fine - something on this side
+            # (normally the firewall) blocked the console's connection.
+            self.app.log(f"Install not started: {exc}")
+            self.app.set_status(
+                "The PS4 could not download from this PC - its connection was blocked before a "
+                "single byte arrived. Allow incoming TCP connections from the console to this "
+                "PC (see the link in the log) and press Install again; sending the package to "
+                "the console over FTP below still works.", "warn")
+            self.progress_label.configure(text="Not started - the console could not reach this PC.",
+                                          fg=Theme.warn)
+            self.stop_button.set_enabled(False)
+            return
+        self.app.log(f"Install failed: {exc}")
         self.app.set_status(f"Install failed: {exc}", "bad")
         self.progress_label.configure(text="Failed.", fg=Theme.bad)
         self.progress["value"] = 0
         self.stop_button.set_enabled(False)
 
     # -- tracking -----------------------------------------------------------
-    def start_tracking(self, task: pkg_manager.InstallTask, source: str = "") -> None:
+    def start_tracking(self, task: pkg_manager.InstallTask, source: str = "",
+                       title_id: str = "") -> None:
         self.task = task
+        self.confirm_title = title_id or ""
+        self._finish_started: Optional[float] = None
+        self._last_state = ""
+        self._last_percent = -1.0
+        self._last_change = time.monotonic()
+        self._stall_noticed = False
+        self._poll_failures = 0
         self.progress["value"] = 0
         self.progress_label.configure(text=f"Task {task.task_id} started ...", fg=Theme.text_dim)
         self.stop_button.set_enabled(True)
@@ -3549,33 +4443,141 @@ class PkgManagerView(tk.Frame):
         if installer is None or task is None:
             return
 
-        def work() -> pkg_manager.TaskProgress:
-            return installer.progress(task.task_id)
+        def work() -> Tuple[pkg_manager.TaskProgress, Optional[bool]]:
+            state = installer.progress(task.task_id)
+            # a console whose copy counter is stuck at 100 cannot say when the
+            # copy finished - its title list can, so ask it on every such poll
+            confirms = None
+            if state.finishing and self.confirm_title:
+                confirms = installer.is_exists(self.confirm_title)[0]
+            return state, confirms
 
-        def done(state: pkg_manager.TaskProgress) -> None:
+        def done(reading: Tuple[pkg_manager.TaskProgress, Optional[bool]]) -> None:
+            state, confirmed = reading
+            self._poll_failures = 0
+            # something answered, so whatever the last failure said no longer
+            # holds - keep the pill honest about what the console is doing
+            self.service_pill.set("Installer ready", Theme.good)
             self.progress["value"] = max(0.0, min(100.0, state.percent))
             self.progress_label.configure(text=state.detail or state.state, fg=Theme.text_dim)
+            self._note_progress(state)
             if state.failed:
+                self.app.log(f"Install task {task.task_id} failed: 0x{state.error:08x} - "
+                             f"{pkg_manager.describe_error(state.error)}")
                 self.app.set_status(f"Install failed: {state.detail}", "bad")
                 self._finish_tracking()
                 return
+            if state.finishing:
+                self._watch_finish(confirmed, task)
+                return
             if state.done:
-                name = task.title or "Package"
-                self.progress["value"] = 100
-                self.progress_label.configure(text="Installed.", fg=Theme.good)
-                self.app.set_status(f"{name} installed on the PS4.", "good")
-                self.app.log(f"Install task {task.task_id} finished: {name}")
-                self._finish_tracking()
-                self.refresh_installed(quiet=True)
+                self._installed(task)
                 return
             self._schedule_poll()
 
         def failed(exc: BaseException) -> None:
+            # Remote Package Installer serves its API and its transfers on one
+            # thread, so a progress read that times out mid-download is normal
+            # and must not be logged as an error or counted as a failure.
+            if isinstance(exc, pkg_manager.InstallerBusy):
+                self.progress_label.configure(
+                    text="Console busy with the transfer - progress resumes when it answers.",
+                    fg=Theme.text_dim)
+                self._schedule_poll(self.POLL_MS * 2)
+                return
             # a hiccup while polling must not abort a running install
             self.app.log(f"Progress check failed: {exc}")
+            if isinstance(exc, pkg_manager.InstallerUnavailable):
+                self.service_pill.set("Installer not answering", Theme.warn)
+            self._poll_failures += 1
+            if self._poll_failures >= self.POLL_FAILURES_BEFORE_WARNING and not self._stall_noticed:
+                # the service itself stopped answering, which is what a closed or
+                # suspended Remote Package Installer looks like from here
+                self._stall_noticed = True
+                self.progress_label.configure(
+                    text="Not answering - is Remote Package Installer still open on the PS4?",
+                    fg=Theme.warn)
+                self.app.set_status(
+                    "The console stopped answering - bring Remote Package Installer back to the "
+                    "foreground to let the install continue.", "warn")
+                self.app.log("Progress checks stopped answering after "
+                             f"{self._poll_failures} tries - the installer app may have been "
+                             "suspended or closed on the console.")
             self._schedule_poll(self.POLL_MS * 2)
 
         self.app.worker.submit(work, done, failed, name="pkg-progress")
+
+    def _installed(self, task: pkg_manager.InstallTask) -> None:
+        name = task.title or "Package"
+        self.progress["value"] = 100
+        self.progress_label.configure(text="Installed.", fg=Theme.good)
+        self.app.set_status(f"{name} installed on the PS4.", "good")
+        self.app.log(f"Install task {task.task_id} finished: {name}")
+        self._finish_tracking()
+        self.refresh_installed(quiet=True)
+
+    def _watch_finish(self, confirmed: Optional[bool], task: pkg_manager.InstallTask) -> None:
+        """Wait out the copy phase on a console whose copy counter is stuck at 100.
+
+        The download is complete either way; this only decides what is reported.
+        With a title id the console's own title list is the referee, so
+        "Installed." is not shown until the title is really there. Without one
+        there is nothing to ask about, so the console's word is all there is.
+        """
+        now = time.monotonic()
+        if self._finish_started is None:
+            self._finish_started = now
+            self.app.log("The console reports its copy counter as 100 the whole time, so the "
+                         "install is confirmed against its title list instead.")
+        if confirmed:
+            self._installed(task)
+            return
+        if confirmed is None:
+            self.app.log("This package's name and header carry no title id, so the install "
+                         "cannot be confirmed against the title list - taking the console's "
+                         "word for it.")
+            self._installed(task)
+            return
+        waited = now - self._finish_started
+        if waited >= self.FINISH_SECONDS:
+            name = task.title or "The package"
+            self.progress_label.configure(text="Downloaded, but no title appeared.", fg=Theme.warn)
+            self.app.set_status(
+                f"{name} downloaded, but {self.confirm_title} is still not in the console's "
+                f"title list after {int(waited)} s - check the console's notifications.", "warn")
+            self.app.log(f"Install task {task.task_id}: downloaded, but {self.confirm_title} did "
+                         f"not show up within {int(self.FINISH_SECONDS)} s.")
+            self._finish_tracking()
+            return
+        self._schedule_poll()
+
+    def _note_progress(self, state: pkg_manager.TaskProgress) -> None:
+        """Warn once when a live task stops moving (a suspended installer app)."""
+        now = time.monotonic()
+        if state.finishing:
+            # waiting for the copy is not a stall - it is the phase itself
+            self._last_state, self._last_percent = state.state, state.percent
+            self._last_change = now
+            return
+        moved = (state.state != self._last_state
+                 or abs(state.percent - self._last_percent) >= 0.01)
+        if moved:
+            self._last_state = state.state
+            self._last_percent = state.percent
+            self._last_change = now
+            return          # one notice per task: a stop-start transfer warns once
+        if self._stall_noticed or (now - self._last_change) < self.STALL_SECONDS:
+            return
+        self._stall_noticed = True
+        self.progress_label.configure(
+            text=f"No progress for {int(now - self._last_change)} s - keep Remote Package Installer "
+                 "in the foreground on the PS4.", fg=Theme.warn)
+        self.app.set_status(
+            "The install stopped moving - the console suspends background apps, so bring Remote "
+            "Package Installer back to the foreground.", "warn")
+        self.app.log(f"No progress for {int(now - self._last_change)} s in task "
+                     f"{getattr(self.task, 'task_id', '?')} ({state.state}) - the installer app may "
+                     "have been suspended on the console.")
 
     def _finish_tracking(self) -> None:
         self._cancel_poll()
@@ -3659,19 +4661,47 @@ class PkgManagerView(tk.Frame):
         paths = [Path(p) for p in chosen]
         self.app.begin_busy(f"Sending {len(paths)} file(s) to the PS4 ...")
 
-        def work() -> List[str]:
+        def work() -> Tuple[List[str], Tuple[int, List[str], List[str]]]:
             ftp.ensure_dir(directory)
             sent: List[str] = []
+            verified = 0
+            repaired: List[str] = []
+            problems: List[str] = []
             for path in paths:
                 remote = join_remote(directory, path.name)
                 ftp.upload(path, remote, progress=self.app.worker.progress(self.app.on_progress))
                 sent.append(remote)
-            return sent
+                # automatic verification + repair: read it back, compare hashes,
+                # and send it again when the copy is short or damaged
+                ok, text, was_repaired = ftp.repair_copy(
+                    path, remote, progress=self.app.worker.progress(self.app.on_progress))
+                if ok:
+                    verified += 1
+                    if was_repaired:
+                        repaired.append(text)
+                else:
+                    problems.append(text)
+            return sent, (verified, problems, repaired)
 
-        def done(sent: List[str]) -> None:
+        def done(result: Tuple[List[str], Tuple[int, List[str], List[str]]]) -> None:
+            sent, (verified, problems, repaired) = result
             self.app.end_busy()
-            self.app.set_status(f"Sent {len(sent)} file(s) to {directory} on the PS4.", "good")
             self.app.log("Sent: " + ", ".join(sent))
+            for line in repaired:
+                self.app.log("Auto repair: " + line)
+            self.app.log(f"Verified {verified} of {len(sent)} file(s) on the PS4 "
+                         "(hash checked).")
+            for problem in problems:
+                self.app.log(f"Verification failed: {problem}")
+            if problems:
+                self.app.set_status(
+                    f"Sent {len(sent)} file(s), but {len(problems)} did not verify "
+                    "- see the log.", "bad")
+            else:
+                extra = f", {len(repaired)} repaired" if repaired else ""
+                self.app.set_status(
+                    f"Sent and verified {verified} file(s) to {directory} on the PS4{extra}.",
+                    "good")
             self.refresh_console_pkgs()
 
         def failed(exc: BaseException) -> None:
@@ -3679,6 +4709,123 @@ class PkgManagerView(tk.Frame):
             self.app.set_status(f"Send failed: {exc}", "bad")
 
         self.app.worker.submit(work, done, failed, name="pkg-send")
+
+    def send_pkg_folder(self) -> None:
+        """Copy every .pkg of a folder onto the console in one go.
+
+        The console's package folder (pkg_dir, /data/pkg by default) is what
+        GoldHEN's package installer reads, so after this the packages can be
+        installed on the PS4 itself - no PC, no FileZilla, no second transfer.
+        Files the console already has under the same name are skipped, so the
+        same folder can be sent again to pick up what was added later.
+        """
+        ftp = self.require_ftp()
+        if ftp is None:
+            return
+        folder = filedialog.askdirectory(
+            parent=self, mustexist=True,
+            title=f"Choose a folder of .pkg files for {self.pkg_dir()} on the PS4")
+        if not folder:
+            return
+        source = Path(folder)
+        try:
+            found = sorted(
+                (path for path in source.iterdir()
+                 if path.is_file() and path.suffix.lower() == ".pkg"),
+                key=lambda path: path.name.lower())
+        except OSError as exc:
+            self.app.set_status(f"Could not read {folder}: {exc}", "bad")
+            return
+        if not found:
+            self.app.set_status(f"No .pkg files in {folder}.", "warn")
+            return
+        directory = self.pkg_dir()
+        self.app.begin_busy(f"Sending {len(found)} .pkg file(s) to {directory} on the PS4 ...")
+
+        def work() -> Tuple[List[str], List[str], List[str], Tuple[int, List[str], List[str]]]:
+            ftp.ensure_dir(directory)
+            try:
+                existing = {entry.name: entry.size
+                            for entry in pkg_manager.pkg_entries(ftp.listdir(directory))}
+            except Exception:
+                existing = {}
+            sent: List[str] = []
+            errors: List[str] = []
+            replaced: List[str] = []
+            verified = 0
+            repaired: List[str] = []
+            problems: List[str] = []
+            for path in found:
+                try:
+                    local_size = path.stat().st_size
+                except OSError:
+                    continue
+                if path.name in existing:
+                    # Only a complete copy may be skipped.  A file left behind
+                    # by an interrupted send is precisely what makes the
+                    # console's installer stop part-way with a download error.
+                    if (existing[path.name] is not None
+                            and ftp.size_is_complete(existing[path.name], local_size)):
+                        verified += 1       # already there, size checked
+                        continue
+                    replaced.append(
+                        f"{path.name} ({existing[path.name] or 0} of {local_size} bytes on the PS4)")
+                remote = join_remote(directory, path.name)
+                try:
+                    ftp.upload(path, remote,
+                               progress=self.app.worker.progress(self.app.on_progress))
+                except Exception as exc:  # one bad file must not stop the batch
+                    errors.append(f"{path.name}: {exc}")
+                    continue
+                sent.append(remote)
+                # automatic verification and repair of what was just sent: read
+                # it back, compare hashes, and send it again when the copy is
+                # short or damaged
+                ok, text, was_repaired = ftp.repair_copy(
+                    path, remote, progress=self.app.worker.progress(self.app.on_progress))
+                if ok:
+                    verified += 1
+                    if was_repaired:
+                        repaired.append(text)
+                else:
+                    problems.append(text)
+            return sent, errors, replaced, (verified, problems, repaired)
+
+        def done(result: Tuple[List[str], List[str], List[str],
+                               Tuple[int, List[str], List[str]]]) -> None:
+            sent, errors, replaced, (verified, problems, repaired) = result
+            self.app.end_busy()
+            for line in repaired:
+                self.app.log("Auto repair: " + line)
+            if sent:
+                self.app.log("Sent: " + ", ".join(sent))
+            if replaced:
+                self.app.log("Replaced an incomplete copy of: " + ", ".join(replaced))
+            if errors:
+                self.app.log("Not sent: " + ", ".join(errors))
+            self.app.log(f"Verified {verified} of {len(found)} file(s) in {directory} "
+                         "(sent files hash checked).")
+            for problem in problems:
+                self.app.log(f"Verification failed: {problem}")
+            skipped = len(found) - len(sent) - len(errors)
+            parts = [f"{len(sent)} file(s) sent to {directory}"]
+            if skipped:
+                parts.append(f"{skipped} already there")
+            if errors:
+                parts.append(f"{len(errors)} failed")
+            if repaired:
+                parts.append(f"{len(repaired)} repaired")
+            if problems:
+                parts.append(f"{len(problems)} incomplete")
+            self.app.set_status("; ".join(parts) + ".",
+                                "bad" if (errors or problems) else "good")
+            self.refresh_console_pkgs()
+
+        def failed(exc: BaseException) -> None:
+            self.app.end_busy()
+            self.app.set_status(f"Send failed: {exc}", "bad")
+
+        self.app.worker.submit(work, done, failed, name="pkg-send-folder")
 
     def delete_console_pkgs(self) -> None:
         ftp = self.require_ftp()
@@ -3799,6 +4946,491 @@ class PkgManagerView(tk.Frame):
         self.ensure_service(installer, then=start)
 
 
+class DevView(tk.Frame):
+    """Build a homebrew .pkg here, install it, and read what the console says back.
+
+    This is the loop a PS4 pkg actually needs: toolchain -> make -> install over
+    the console's own installer -> payload/klog feedback.  Nothing is copied to
+    the console by hand and no Sony SDK is involved; the console still does the
+    installing it is good at.
+    """
+
+    KLOG_SECONDS = 10.0
+
+    def __init__(self, app, master) -> None:
+        super().__init__(master, bg=Theme.bg)
+        self.app = app
+        self.last_pkg: Optional[Path] = None
+        self._klog_stop: Optional[threading.Event] = None
+        self._app_ctl = None
+
+        head = tk.Frame(self, bg=Theme.bg)
+        head.pack(fill="x", padx=24, pady=(20, 0))
+        left = tk.Frame(head, bg=Theme.bg)
+        left.pack(side="left")
+        tk.Label(left, text="Homebrew dev", bg=Theme.bg, fg=Theme.text,
+                 font=Theme.font_h1).pack(anchor="w")
+        tk.Label(left, text="Build an OpenOrbis .pkg, install it on the console, and read its feedback.",
+                 bg=Theme.bg, fg=Theme.muted, font=Theme.font_small).pack(anchor="w", pady=(2, 0))
+
+        body = VScrollFrame(self, bg=Theme.bg)
+        body.pack(fill="both", expand=True, padx=24, pady=(14, 14))
+        inner = body.inner
+
+        cfg = app.config
+        # -- toolchain --------------------------------------------------
+        card = self._card(inner, "Toolchain",
+                          "Point these at an OpenOrbis PS4 toolchain. The bundled PkgTool needs "
+                          "libssl 1.1 and the .NET invariant switch on minimal Linux installs; "
+                          "Check tells you which part is missing.")
+        self.var_toolchain = tk.StringVar(value=cfg.dev_toolchain)
+        self.var_clang = tk.StringVar(value=cfg.dev_clang_bin)
+        self.var_libs = tk.StringVar(value=cfg.dev_libs_dir)
+        self._path_row(card, "Toolchain folder", self.var_toolchain, self._browse_toolchain)
+        self._path_row(card, "LLVM bin folder", self.var_clang, self._browse_clang)
+        self._path_row(card, "Extra libraries", self.var_libs, self._browse_libs)
+        row = tk.Frame(card, bg=Theme.surface)
+        row.pack(fill="x", padx=14, pady=(0, 12))
+        CButton(row, "Check", command=self.check_toolchain, variant="primary",
+                bg=Theme.surface, width=100).pack(side="left")
+        self.toolchain_label = tk.Label(row, text="not checked", bg=Theme.surface, fg=Theme.muted,
+                                        font=Theme.font_small, anchor="w")
+        self.toolchain_label.pack(side="left", padx=12)
+
+        # -- project ----------------------------------------------------
+        card = self._card(inner, "Project",
+                          "A folder with a Makefile that produces a .pkg (the OpenOrbis samples do). "
+                          "Build runs make with the environment above and reports the package it produced.")
+        self.var_project = tk.StringVar(value=cfg.dev_project)
+        self._path_row(card, "Project folder", self.var_project, self._browse_project)
+        row = tk.Frame(card, bg=Theme.surface)
+        row.pack(fill="x", padx=14, pady=(0, 12))
+        CButton(row, "Build .pkg", command=self.build, variant="primary",
+                bg=Theme.surface, width=110).pack(side="left")
+        CButton(row, "Open build log", command=self.show_log_window, variant="ghost",
+                bg=Theme.surface, width=130).pack(side="left", padx=(8, 0))
+        self.build_label = tk.Label(row, text="no build yet", bg=Theme.surface, fg=Theme.muted,
+                                    font=Theme.font_small, anchor="w")
+        self.build_label.pack(side="left", padx=12)
+
+        # -- deploy + feedback ------------------------------------------
+        card = self._card(inner, "Deploy and feedback",
+                          "Install the built package through the console's installer, push a payload "
+                          "with GoldHEN's BinLoader, or read the console's kernel log.")
+        grid = tk.Frame(card, bg=Theme.surface)
+        grid.pack(fill="x", padx=14, pady=(0, 12))
+        CButton(grid, "Install built .pkg", command=self.install_pkg, variant="primary",
+                bg=Theme.surface, width=140).pack(side="left")
+        CButton(grid, "Send payload…", command=self.send_payload, bg=Theme.surface,
+                width=120).pack(side="left", padx=8)
+        CButton(grid, "Read kernel log", command=self.read_klog, bg=Theme.surface,
+                width=120).pack(side="left", padx=(0, 8))
+        CButton(grid, "Stop log", command=self.stop_klog, variant="ghost", bg=Theme.surface,
+                width=80).pack(side="left")
+
+        frame = tk.Frame(card, bg=Theme.bg)
+        frame.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        self.log_text = tk.Text(frame, height=14, bg=Theme.bg, fg=Theme.text_dim,
+                                font=Theme.font_mono, relief="flat", wrap="word", bd=0,
+                                highlightthickness=0)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.log_text.pack(side="left", fill="both", expand=True)
+
+        # -- console app -------------------------------------------------
+        card = self._card(inner, "Console app (live screen + buttons)",
+                          "A homebrew app with the dev channel on port 3233 hands back the frame it "
+                          "just drew and takes button taps. Connect once the app is running, then the "
+                          "buttons here behave like the pad's: Up/Down move, Cross toggles, Circle exits.")
+        row = tk.Frame(card, bg=Theme.surface)
+        row.pack(fill="x", padx=14, pady=(0, 8))
+        CButton(row, "Connect", command=self.app_connect, variant="primary", bg=Theme.surface,
+                width=95).pack(side="left")
+        for label, key in (("Up", "up"), ("Down", "down"), ("Cross", "cross"),
+                           ("Circle", "circle")):
+            CButton(row, label, command=lambda k=key: self.app_tap(k), bg=Theme.surface,
+                    width=72).pack(side="left", padx=(8, 0))
+        CButton(row, "Screenshot", command=self.app_screenshot, bg=Theme.surface,
+                width=105).pack(side="left", padx=(8, 0))
+        self.app_label = tk.Label(card, text="not connected", bg=Theme.surface, fg=Theme.muted,
+                                  font=Theme.font_small, anchor="w")
+        self.app_label.pack(fill="x", padx=14, pady=(0, 12))
+
+        # -- live patch ---------------------------------------------------
+        card = self._card(
+            inner, "Live patch",
+            "Repair the running app from here, without building or reinstalling anything: a switch "
+            "left on, a manager link that will not open, console info that was read wrong. The app "
+            "applies the change through the same code its own rows use, so its log and its screen "
+            "end up agreeing with it. State only - no clock, package or console file is touched.")
+        row = tk.Frame(card, bg=Theme.surface)
+        row.pack(fill="x", padx=14, pady=(0, 8))
+        CButton(row, "State", command=self.patch_state, variant="primary", bg=Theme.surface,
+                width=80).pack(side="left")
+        for label, which, on in (("Boost on", "boost", True), ("Boost off", "boost", False),
+                                 ("Link on", "link", True), ("Link off", "link", False)):
+            CButton(row, label, command=lambda w=which, o=on: self.patch_switch(w, o),
+                    bg=Theme.surface, width=90).pack(side="left", padx=(8, 0))
+        CButton(row, "Reset", command=self.patch_reset, bg=Theme.surface,
+                width=80).pack(side="left", padx=(8, 0))
+        CButton(row, "Reload", command=self.patch_reload, bg=Theme.surface,
+                width=80).pack(side="left", padx=(8, 0))
+        self.patch_label = tk.Label(card, text="connect to the app above first", bg=Theme.surface,
+                                    fg=Theme.muted, font=Theme.font_small, anchor="w")
+        self.patch_label.pack(fill="x", padx=14, pady=(0, 12))
+
+    # -- layout helpers -------------------------------------------------
+    def _card(self, parent, title: str, hint: str = "") -> tk.Frame:
+        card = tk.Frame(parent, bg=Theme.surface, highlightthickness=1,
+                        highlightbackground=Theme.border)
+        card.pack(fill="x", pady=(0, 14))
+        tk.Label(card, text=title, bg=Theme.surface, fg=Theme.text,
+                 font=Theme.font_h2).pack(anchor="w", padx=14, pady=(12, 0))
+        if hint:
+            tk.Label(card, text=hint, bg=Theme.surface, fg=Theme.muted, font=Theme.font_small,
+                     justify="left", anchor="w", wraplength=880).pack(anchor="w", padx=14, pady=(3, 10))
+        return card
+
+    def _path_row(self, parent, label: str, var: tk.StringVar, browse) -> None:
+        row = tk.Frame(parent, bg=Theme.surface)
+        row.pack(fill="x", padx=14, pady=(0, 8))
+        tk.Label(row, text=label, bg=Theme.surface, fg=Theme.muted, width=16, anchor="w",
+                 font=Theme.font_small).pack(side="left")
+        entry = tk.Entry(row, textvariable=var, bg=Theme.bg, fg=Theme.text, insertbackground=Theme.text,
+                         relief="flat", font=Theme.font_small)
+        entry.pack(side="left", fill="x", expand=True, ipady=4)
+        CButton(row, "Browse", command=browse, variant="ghost", bg=Theme.surface,
+                width=70, height=26).pack(side="left", padx=(8, 0))
+
+    def note(self, text: str) -> None:
+        self.log_text.insert("end", text + "\n")
+        self.log_text.see("end")
+        self.log_text.update_idletasks()
+
+    # -- picking folders ------------------------------------------------
+    def _browse_toolchain(self) -> None:
+        chosen = filedialog.askdirectory(parent=self, title="Choose the OpenOrbis toolchain folder")
+        if chosen:
+            self.var_toolchain.set(chosen)
+            self._save_paths()
+
+    def _browse_clang(self) -> None:
+        chosen = filedialog.askdirectory(parent=self, title="Choose the folder holding clang and ld.lld")
+        if chosen:
+            self.var_clang.set(chosen)
+            self._save_paths()
+
+    def _browse_libs(self) -> None:
+        chosen = filedialog.askdirectory(parent=self, title="Choose a folder with libssl.so.1.1 / libtinfo.so.5")
+        if chosen:
+            self.var_libs.set(chosen)
+            self._save_paths()
+
+    def _browse_project(self) -> None:
+        chosen = filedialog.askdirectory(parent=self, title="Choose the project folder")
+        if chosen:
+            self.var_project.set(chosen)
+            self._save_paths()
+
+    def _save_paths(self) -> None:
+        cfg = self.app.config
+        cfg.dev_toolchain = self.var_toolchain.get().strip()
+        cfg.dev_clang_bin = self.var_clang.get().strip()
+        cfg.dev_libs_dir = self.var_libs.get().strip()
+        cfg.dev_project = self.var_project.get().strip()
+
+    def _env(self):
+        toolchain = Path(self.var_toolchain.get().strip())
+        clang = Path(self.var_clang.get().strip()) if self.var_clang.get().strip() else None
+        libs = Path(self.var_libs.get().strip()) if self.var_libs.get().strip() else None
+        return toolchain, clang, libs, devtools.build_env(toolchain, clang, libs)
+
+    # -- actions --------------------------------------------------------
+    def check_toolchain(self) -> None:
+        toolchain, clang, libs, _env = self._env()
+        self.note(f"checking {toolchain} ...")
+
+        def work():
+            return devtools.check_toolchain(toolchain, clang, libs, progress=self.app.bg_log)
+
+        def done(check) -> None:
+            for line in check.lines:
+                self.note(line)
+            for problem in check.problems:
+                self.note("! " + problem)
+            self.toolchain_label.configure(text=check.summary(),
+                                          fg=Theme.good if check.ok else Theme.warn)
+            self.app.set_status(check.summary(), "good" if check.ok else "warn")
+
+        def failed(exc: BaseException) -> None:
+            self.note(f"! {exc}")
+
+        self.app.worker.submit(work, done, failed, name="dev-check")
+
+    def build(self) -> None:
+        project_text = self.var_project.get().strip()
+        if not project_text:
+            self.app.set_status("Pick a project folder first.", "warn")
+            return
+        self._save_paths()
+        toolchain, clang, libs, env = self._env()
+        project = Path(project_text)
+        self.note(f"building {project} ...")
+        self.build_label.configure(text="building ...", fg=Theme.text_dim)
+
+        def work():
+            return devtools.build_project(project, env, on_line=self._thread_note)
+
+        def done(result) -> None:
+            for line in result.message.splitlines():
+                self.note(line)
+            self.last_pkg = result.pkg if result.ok else self.last_pkg
+            if result.ok and result.pkg is not None:
+                size = fmt_size(result.pkg.stat().st_size)
+                self.build_label.configure(text=f"{result.pkg.name} ({size})", fg=Theme.good)
+                self.app.set_status(f"Built {result.pkg.name} ({size})", "good")
+            else:
+                self.build_label.configure(text=result.message[:80], fg=Theme.bad)
+                self.app.set_status(result.message, "bad")
+
+        def failed(exc: BaseException) -> None:
+            self.build_label.configure(text="build failed", fg=Theme.bad)
+            self.note(f"! {exc}")
+
+        self.app.worker.submit(work, done, failed, name="dev-build")
+
+    def _thread_note(self, line: str) -> None:
+        # called from the build thread; hop to the UI thread
+        self.app.after(0, lambda: self.note(line))
+
+    def show_log_window(self) -> None:
+        self.app.toggle_log()
+
+    def install_pkg(self) -> None:
+        pkg = self.last_pkg
+        if pkg is None or not pkg.is_file():
+            project_text = self.var_project.get().strip()
+            if project_text:
+                pkg = devtools.newest_pkg(Path(project_text))
+        if pkg is None or not pkg.is_file():
+            self.app.set_status("No .pkg to install yet - build one first.", "warn")
+            return
+        host = self.app.console_host()
+        if not host:
+            self.app.set_status("Set the console's address on the Settings page first.", "warn")
+            return
+        self.note(f"installing {pkg.name} on {host} ...")
+
+        def work():
+            installer = pkg_manager.RemoteInstaller(host, logger=self.app.bg_log)
+            check = pkg_manager.ensure_installer_running(installer, logger=self.app.bg_log)
+            if not check.ready:
+                raise pkg_manager.InstallerError(check.message)
+            ip = pkg_manager.local_ip_for(host)
+            if not ip:
+                raise pkg_manager.InstallerError("This PC has no route to the console.")
+            server = pkg_manager.LocalPkgServer([pkg], ip, allow_from=host, logger=self.app.bg_log)
+            server.start()
+            try:
+                task = installer.install_direct(server.urls())
+            finally:
+                pass
+            title = pkg_manager.title_id_from_pkg(pkg) or pkg_manager.title_id_from_name(pkg.name) or ""
+            deadline = time.monotonic() + 900
+            while time.monotonic() < deadline:
+                progress = installer.progress(task.task_id)
+                if progress.done or progress.failed or progress.state in ("error", "cancelled"):
+                    break
+                if progress.state == "finishing" and title:
+                    exists, _size = installer.is_exists(title)
+                    if exists:
+                        break
+                time.sleep(1.5)
+            server.stop()
+            return task, progress, title
+
+        def done(result) -> None:
+            task, progress, title = result
+            self.note(f"task {task.task_id}: {progress.state} {progress.percent:.0f}% {progress.detail}")
+            if progress.failed:
+                self.app.set_status(progress.detail or "Install failed.", "bad")
+            else:
+                self.app.set_status(f"{title or task.title} installed.", "good")
+
+        def failed(exc: BaseException) -> None:
+            self.note(f"! install failed: {exc}")
+            self.app.set_status(str(exc), "bad")
+
+        self.app.worker.submit(work, done, failed, name="dev-install")
+
+    def send_payload(self) -> None:
+        host = self.app.console_host()
+        if not host:
+            self.app.set_status("Set the console's address on the Settings page first.", "warn")
+            return
+        chosen = filedialog.askopenfilename(parent=self, title="Choose a payload (.bin / .elf)",
+                                            filetypes=[("Payloads", "*.bin *.elf"), ("All files", "*.*")])
+        if not chosen:
+            return
+        payload = Path(chosen)
+        self.app.config.dev_payload = str(payload)
+        self.note(f"sending {payload.name} to {host}:{devtools.PAYLOAD_PORT} ...")
+
+        def work():
+            return devtools.push_payload(host, payload, progress=self.app.bg_log)
+
+        def done(reply: str) -> None:
+            self.note("payload sent" + (f": {reply[:160]}" if reply else ""))
+            self.app.set_status("Payload sent - read the kernel log for its output.", "good")
+
+        def failed(exc: BaseException) -> None:
+            self.note(f"! payload failed: {exc}")
+            self.app.set_status(f"Payload failed: {exc}", "bad")
+
+        self.app.worker.submit(work, done, failed, name="dev-payload")
+
+    def read_klog(self) -> None:
+        host = self.app.console_host()
+        if not host:
+            self.app.set_status("Set the console's address on the Settings page first.", "warn")
+            return
+        self.stop_klog()
+        stop = threading.Event()
+        self._klog_stop = stop
+        self.note(f"reading {host}:{devtools.KLOG_PORT} for {self.KLOG_SECONDS:.0f}s ...")
+
+        def work():
+            return devtools.capture_klog(host, self.KLOG_SECONDS, on_line=self._thread_note, stop=stop)
+
+        def done(count: int) -> None:
+            self.note(f"kernel log closed after {count} lines")
+
+        def failed(exc: BaseException) -> None:
+            self.note(f"! kernel log: {exc}")
+
+        self.app.worker.submit(work, done, failed, name="dev-klog")
+
+    def stop_klog(self) -> None:
+        if self._klog_stop is not None:
+            self._klog_stop.set()
+            self._klog_stop = None
+
+    # -- the app's own screen -------------------------------------------
+    def _shots_dir(self) -> Path:
+        directory = CONFIG_FILE.parent / "dev-shots"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def app_connect(self) -> None:
+        host = self.app.console_host()
+        if not host:
+            self.app.set_status("Set the console's address on the Settings page first.", "warn")
+            return
+        self.note(f"connecting to the app on {host}:{devtools.APP_PORT} ...")
+
+        def work():
+            control = devtools.AppControl(host)
+            return control, control.hello()
+
+        def done(result) -> None:
+            control, hello = result
+            self._app_ctl = control
+            self.note(hello)
+            self.app_label.configure(text=hello, fg=Theme.good)
+            self.app.set_status("Connected to the app.", "good")
+
+        def failed(exc: BaseException) -> None:
+            self._app_ctl = None
+            self.app_label.configure(text="not connected", fg=Theme.warn)
+            self.note(f"! app control: {exc}")
+
+        self.app.worker.submit(work, done, failed, name="dev-app-connect")
+
+    def app_tap(self, key: str) -> None:
+        control = self._app_ctl
+        if control is None:
+            self.app.set_status("Connect to the app first.", "warn")
+            return
+        self.note(f"tapping {key} ...")
+
+        def work():
+            state = control.tap(key)
+            shot = control.snapshot(self._shots_dir() / f"screen-{time.strftime('%H%M%S')}.png")
+            return state, shot
+
+        def done(result) -> None:
+            state, shot = result
+            self.note(f"tap {key} -> boost={state.get('boost')} sel={state.get('sel')}")
+            self.note(f"screenshot -> {shot}")
+            self.app_label.configure(text=f"boost={state.get('boost')} row={state.get('sel')}",
+                                     fg=Theme.good)
+
+        def failed(exc: BaseException) -> None:
+            self._app_ctl = None
+            self.app_label.configure(text="not connected", fg=Theme.warn)
+            self.note(f"! app control lost: {exc}")
+
+        self.app.worker.submit(work, done, failed, name="dev-app-tap")
+
+    def app_screenshot(self) -> None:
+        control = self._app_ctl
+        if control is None:
+            self.app.set_status("Connect to the app first.", "warn")
+            return
+
+        def work():
+            return control.snapshot(self._shots_dir() / f"screen-{time.strftime('%H%M%S')}.png")
+
+        def done(path) -> None:
+            self.note(f"screenshot -> {path}")
+
+        def failed(exc: BaseException) -> None:
+            self.note(f"! screenshot: {exc}")
+
+        self.app.worker.submit(work, done, failed, name="dev-app-shot")
+
+    # -- live patch -----------------------------------------------------
+    def _patch_call(self, label: str, call) -> None:
+        """Send one patch command over the app connection this page already has."""
+        control = self._app_ctl
+        if control is None:
+            self.app.set_status("Connect to the app first - live patch uses that connection.", "warn")
+            return
+        self.note(f"patch {label} ...")
+
+        def work():
+            return call(control)
+
+        def done(reply: str) -> None:
+            self.note(reply)
+            self.patch_label.configure(text=reply, fg=Theme.good)
+            self.app.set_status(f"Live patch: {reply}", "good")
+
+        def failed(exc: BaseException) -> None:
+            self._app_ctl = None
+            self.patch_label.configure(text="live patch lost the app", fg=Theme.warn)
+            self.note(f"! live patch: {exc}")
+            self.app.set_status(f"Live patch failed: {exc}", "bad")
+
+        self.app.worker.submit(work, done, failed, name="dev-patch")
+
+    def patch_state(self) -> None:
+        self._patch_call("status", lambda control: control.patch_status())
+
+    def patch_switch(self, which: str, on: bool) -> None:
+        if which == "boost":
+            self._patch_call("boost", lambda control: control.patch_boost(on))
+        else:
+            self._patch_call("link", lambda control: control.patch_link(on))
+
+    def patch_reset(self) -> None:
+        self._patch_call("reset", lambda control: control.patch_reset())
+
+    def patch_reload(self) -> None:
+        self._patch_call("reload", lambda control: control.patch_reload())
+
+
 class SettingsView(VScrollFrame):
     """FTP credentials + behaviour settings."""
 
@@ -3817,6 +5449,7 @@ class SettingsView(VScrollFrame):
         self._connection_card()
         self._payloader_card()
         self._saved_card()
+        self._minecraft_card()
         self._behaviour_card()
         self._about_card()
 
@@ -4122,6 +5755,32 @@ class SettingsView(VScrollFrame):
                               fg=Theme.text_dim)
         self.app.set_status("Saved PS4 forgotten.", "muted")
 
+    def _minecraft_card(self) -> None:
+        body = self._card(
+            "Minecraft Java mods",
+            "The PS4 plays Minecraft: Java Edition through the Roberix launcher (Minu "
+            "Studio), which keeps every instance in its own folder. A mod is a .jar, and it "
+            "belongs in that instance's game/mods folder - the same place a PC launcher calls "
+            ".minecraft/mods. The Minecraft Java mods page finds the instances here, reads each "
+            "instance's Minecraft version and loader, and copies whatever you drop into the "
+            "right folder: a mod into mods/, a shader pack into shaderpacks/. Leave the folder "
+            "empty for the launcher's own “/data/orbis-jdk/launcher/instances”.")
+        self._entry_row(body, "mc_instance_root", "Instances folder",
+                        default=mc_mods.INSTANCE_ROOT,
+                        hint="the Roberix launcher's instances folder", width=48, mono=True)
+        actions = self._row(body, "")
+        CButton(actions, "Use the launcher's folder",
+                command=lambda: self.vars["mc_instance_root"].set(mc_mods.INSTANCE_ROOT),
+                bg=Theme.surface, height=30).pack(side="left")
+        self._entry_row(body, "mc_instance", "Instance",
+                        hint="folder name - empty = the first instance", width=32, mono=True)
+        tk.Label(body, text="Mods and shaders are copied over the same FTP connection as "
+                            "plugins. Restart the instance in the launcher and the loader picks "
+                            "them up; a mod for another loader or Minecraft version is reported "
+                            "before it is copied.",
+                 bg=Theme.surface, fg=Theme.muted, font=Theme.font_small, justify="left",
+                 anchor="w", wraplength=560).pack(anchor="w", pady=(8, 0))
+
     def _behaviour_card(self) -> None:
         body = self._card("Behaviour")
         self._switch_row(body, "auto_apply", "Save changes automatically",
@@ -4302,6 +5961,7 @@ class SettingsView(VScrollFrame):
 class Ps4ManagerApp(tk.Tk):
     def __init__(self, config: Config, args: Optional[argparse.Namespace] = None) -> None:
         super().__init__()
+        self._enable_drag_and_drop()
         self.config = config
         self.args = args
         self.ftp: Optional[Ps4Ftp] = None
@@ -4319,6 +5979,10 @@ class Ps4ManagerApp(tk.Tk):
         self._titles_resolved: set = set()
         self.last_remote_text: str = ""
         self._apply_job: Optional[str] = None
+        # The launcher's instances and which one the mods page is showing, as
+        # of the last scan (the folders only exist once the launcher has made
+        # an instance, so nothing is assumed before that)
+        self._mc_instances_live: List[mc_mods.Instance] = []
 
         self.title(APP_NAME)
         self.configure(bg=Theme.bg)
@@ -4346,6 +6010,24 @@ class Ps4ManagerApp(tk.Tk):
         self.bind("<F5>", lambda _e: self.reload_async())
 
         self.after(120, self._startup)
+
+    def _enable_drag_and_drop(self) -> None:
+        """Load tkdnd into this interpreter *if* the optional package is usable.
+
+        ``TkinterDnD.Tk`` does exactly this in its own constructor, but making it
+        the base class would mean a broken tkdnd (wrong platform binary, a
+        library that will not load) stops the whole app from starting.  Here a
+        broken install only turns drag & drop off, and the Minecraft page says
+        so and offers "Add mods ..." instead.
+        """
+        global DND_OK
+        if not DND_OK or TkinterDnD is None:
+            return
+        try:
+            TkinterDnD._require(self)  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001 - any failure just disables the feature
+            DND_OK = False
+            print(f"[dnd] drag & drop unavailable ({exc}); files can still be added with Add mods ...")
 
     # -- layout -----------------------------------------------------------
     def _init_ttk_style(self) -> None:
@@ -4427,7 +6109,8 @@ class Ps4ManagerApp(tk.Tk):
         self.content.pack(side="left", fill="both", expand=True)
 
         self.nav_buttons: Dict[str, CButton] = {}
-        for index, (key, label) in enumerate((("plugins", "Plugin tool"), ("pkgs", "PKG manager"),
+        for index, (key, label) in enumerate((("plugins", "Plugin tool"), ("mc", "Minecraft mods"),
+                                              ("pkgs", "PKG manager"), ("dev", "Homebrew dev"),
                                               ("settings", "Settings"))):
             button = CButton(sidebar, "   " + label, command=lambda k=key: self.show_view(k),
                              variant="nav", bg=Theme.bg, height=38, width=180, anchor="w", padx=14)
@@ -4462,8 +6145,10 @@ class Ps4ManagerApp(tk.Tk):
 
         self.views: Dict[str, tk.Frame] = {
             "plugins": PluginsView(self, self.content),
+            "mc": MinecraftView(self, self.content),
             "files": FilesView(self, self.content),
             "pkgs": PkgManagerView(self, self.content),
+            "dev": DevView(self, self.content),
             "settings": SettingsView(self, self.content),
         }
         for view in self.views.values():
@@ -4508,6 +6193,8 @@ class Ps4ManagerApp(tk.Tk):
         if key == "settings" and isinstance(view, SettingsView):
             view.load_from_config()
         if key == "pkgs" and isinstance(view, PkgManagerView):
+            view.on_shown()
+        if key == "mc" and isinstance(view, MinecraftView):
             view.on_shown()
 
     # -- status / logging -------------------------------------------------
@@ -4651,6 +6338,11 @@ class Ps4ManagerApp(tk.Tk):
         self.set_status("Disconnected.", "muted")
         self.log("Disconnected from the PS4.")
         self.views["plugins"].rebuild()
+        mc_view = self.views.get("mc") if hasattr(self, "views") else None
+        if isinstance(mc_view, MinecraftView):
+            mc_view.mods = []
+            mc_view.instances = []
+            mc_view.rebuild()
 
     def refresh_payloader_pill(self) -> None:
         """One pill says it all: payload server off, ready, or not answering."""
@@ -5122,6 +6814,312 @@ class Ps4ManagerApp(tk.Tk):
 
         self.worker.submit(work, done, lambda exc: self.log(f"Refresh failed: {exc}"), name="refresh")
 
+    # -- minecraft packs --------------------------------------------------
+    def mc_root(self) -> str:
+        """The folder on the console that holds the launcher's instances.
+
+        Empty config means the launcher's own default; a folder picked by hand
+        is saved and always wins. Nothing here assumes an instance exists - the
+        launcher makes the folders when the first instance is created.
+        """
+        root = (self.config.mc_instance_root or "").strip() or mc_mods.INSTANCE_ROOT
+        if not root.startswith("/"):
+            root = "/" + root
+        return root.rstrip("/") or "/"
+
+    def mc_view(self) -> Optional["MinecraftView"]:
+        view = self.views.get("mc") if hasattr(self, "views") else None
+        return view if isinstance(view, MinecraftView) else None
+
+    def mc_active_instance(self) -> Optional[mc_mods.Instance]:
+        """The instance the page is showing (from the last scan)."""
+        view = self.mc_view()
+        if view is None:
+            return None
+        return view.active_instance()
+
+    def mc_refresh_async(self, quiet: bool = False) -> None:
+        """Find the instances, then list the active one's mods."""
+        view = self.mc_view()
+        if self.ftp is None:
+            if view is not None:
+                view.mods = []
+                view.instances = []
+                view.rebuild()
+            if not quiet:
+                self.set_status("Connect to your PS4 to list its Minecraft Java mods.", "warn")
+            return
+        ftp = self.ftp
+        root = self.mc_root()
+        wanted = (self.config.mc_instance or "").strip()
+        self.begin_busy("Looking for the launcher's instances ...")
+
+        def work() -> Tuple[List[mc_mods.Instance], str, List[mc_mods.RemoteMod]]:
+            instances = mc_mods.find_instances(ftp, root, logger=self.bg_log)
+            active = next((i for i in instances if i.id == wanted), None)
+            if active is None and instances:
+                active = instances[0]
+            mods = mc_mods.list_mods(ftp, active.mods, logger=self.bg_log) if active else []
+            return instances, (active.id if active else ""), mods
+
+        def done(result: Tuple[List[mc_mods.Instance], str, List[mc_mods.RemoteMod]]) -> None:
+            self.end_busy()
+            instances, active_id, mods = result
+            if view is not None:
+                view.set_instances(instances, active_id)
+                view.mods = mods
+                view.rebuild()
+            if not instances:
+                self.set_status("No instance in the Roberix launcher yet - create one there "
+                                "(Fabric or Forge) and press Reload mods.", "warn")
+            elif not mods:
+                self.set_status(f"Instance {active_id} has no mods yet - drop a .jar on the "
+                                f"Minecraft Java mods page.", "muted")
+            else:
+                enabled = sum(1 for m in mods if m.enabled)
+                self.set_status(f"{len(mods)} mod{'s' if len(mods) != 1 else ''} in {active_id} "
+                                f"({enabled} enabled)", "good")
+
+        def failed(exc: BaseException) -> None:
+            self.end_busy()
+            if isinstance(exc, mc_mods.ModError):
+                self.set_status(str(exc), "warn")
+            else:
+                self.set_status(f"Could not read the Minecraft mods: {exc}", "bad")
+                self.log(f"Minecraft mods list failed: {exc}")
+
+        self.worker.submit(work, done, failed, name="mc-scan")
+
+    def mc_select_instance(self, instance_id: str) -> None:
+        """Switch the page to another instance and remember the choice."""
+        self.config.mc_instance = str(instance_id or "")
+        try:
+            self.config.save()
+        except Exception as exc:
+            self.log(f"Could not save the instance choice: {exc}")
+        self.log(f"Minecraft: instance {self.config.mc_instance or '(first)'}")
+        self.mc_refresh_async(quiet=True)
+
+    def mc_install_paths(self, paths: Sequence[Path]) -> None:
+        """Copy whatever was dropped into the active instance.
+
+        The jars are found first (an archive or a whole folder can hold many),
+        then each one is checked against the instance's loader and Minecraft
+        version - a mismatch is reported, never silently installed.
+        """
+        wanted = [Path(p) for p in paths if str(p or "").strip()]
+        if not wanted:
+            return
+        if self.ftp is None:
+            self.set_status("Connect to your PS4 first - mods are copied straight onto it.", "warn")
+            return
+        ftp = self.ftp
+        root = self.mc_root()
+        chosen = (self.config.mc_instance or "").strip()
+        self.begin_busy(f"Installing {len(wanted)} file(s) ...")
+        self.log("Minecraft mods: installing " + ", ".join(p.name for p in wanted))
+
+        def work() -> Tuple[mc_mods.Instance, mc_mods.InstallReport,
+                            List[Tuple[str, str]]]:
+            instances = mc_mods.find_instances(ftp, root, logger=self.bg_log)
+            if not instances:
+                raise mc_mods.ModError(
+                    "There is no instance in the Roberix launcher yet. Start the launcher on "
+                    "the PS4, create an instance (Fabric for Fabric mods, Forge for Forge ones), "
+                    "then drop the mod again - that is the folder the jar goes into.")
+            active = next((i for i in instances if i.id == chosen), None) or instances[0]
+            mods, skipped = mc_mods.collect_local_mods(wanted, logger=self.bg_log)
+            report = mc_mods.install_mods(
+                ftp, active, mods, logger=self.bg_log,
+                progress=self.worker.progress(self.on_progress))
+            return active, report, skipped
+
+        def done(result: Tuple[mc_mods.Instance, mc_mods.InstallReport,
+                               List[Tuple[str, str]]]) -> None:
+            self.end_busy()
+            active, report, skipped = result
+            self.config.mc_instance = active.id
+            for source, reason in skipped:
+                self.log(f"Minecraft mods: skipped {source} - {reason}")
+            for source, reason in report.failed:
+                self.log(f"Minecraft mods: failed {source} - {reason}")
+            for name, warning in report.warnings:
+                self.log(f"Minecraft mods: {name} - {warning}")
+            self.log(f"Minecraft mods: {report.summary()} -> {report.target}")
+            if report.installed:
+                where = report.target
+                note = ""
+                if report.warnings:
+                    first = report.warnings[0]
+                    note = f" First warning: {first[0]} {first[1]}."
+                self.set_status(f"{report.summary()} in {where} - restart the instance to see "
+                                f"them.{note}", "good")
+                self.mc_refresh_async(quiet=True)
+            elif report.failed:
+                self.set_status(f"No mod was installed: {report.failed[0][1]}", "bad")
+                messagebox.showerror("Minecraft mods", report.failed[0][1], parent=self)
+            else:
+                reason = skipped[0][1] if skipped else "nothing to install"
+                self.set_status(f"Nothing was installed: {reason}", "warn")
+
+        def failed(exc: BaseException) -> None:
+            self.end_busy()
+            self.log(f"Minecraft mods install failed: {exc}")
+            if isinstance(exc, mc_mods.ModError):
+                self.set_status(str(exc), "warn")
+                messagebox.showwarning("Minecraft mods", str(exc), parent=self)
+            else:
+                self.set_status(f"Installing the mod failed: {exc}", "bad")
+
+        self.worker.submit(work, done, failed, name="mc-install")
+
+    def mc_toggle_mods(self, mods: Sequence[mc_mods.RemoteMod], enabled: bool) -> None:
+        mods = list(mods or [])
+        if not mods or self.ftp is None:
+            return
+        ftp = self.ftp
+        self.begin_busy(("Enabling" if enabled else "Disabling") + f" {len(mods)} mod(s) ...")
+
+        def work() -> List[str]:
+            return [mc_mods.set_enabled(ftp, mod, enabled) for mod in mods]
+
+        def done(paths: List[str]) -> None:
+            self.end_busy()
+            word = "Enabled" if enabled else "Disabled"
+            self.set_status(f"{word} {len(paths)} mod(s).", "good")
+            self.log(f"Minecraft mods: {word.lower()} " + ", ".join(Path(p).name for p in paths))
+            self.mc_refresh_async(quiet=True)
+
+        def failed(exc: BaseException) -> None:
+            self.end_busy()
+            self.set_status(f"Could not change the mod: {exc}", "bad")
+
+        self.worker.submit(work, done, failed, name="mc-toggle")
+
+    def mc_remove_mods(self, mods: Sequence[mc_mods.RemoteMod]) -> None:
+        mods = list(mods or [])
+        if not mods or self.ftp is None:
+            return
+        names = ", ".join(m.title for m in mods[:4])
+        more = "" if len(mods) <= 4 else f" and {len(mods) - 4} more"
+        if not messagebox.askyesno(
+            "Remove Minecraft mods",
+            f"Delete {names}{more} from the PS4?\n\n"
+            "The jar is removed from the instance's mods folder. Nothing on this PC is touched.",
+            parent=self,
+        ):
+            return
+        ftp = self.ftp
+        self.begin_busy(f"Removing {len(mods)} mod(s) ...")
+
+        def work() -> int:
+            return mc_mods.remove_mods(ftp, mods, self.bg_log)
+
+        def done(removed: int) -> None:
+            self.end_busy()
+            self.set_status(f"Removed {removed} mod(s) from the PS4.", "good")
+            self.log(f"Minecraft mods: removed {removed} mod(s)")
+            self.mc_refresh_async(quiet=True)
+
+        def failed(exc: BaseException) -> None:
+            self.end_busy()
+            self.set_status(f"Could not remove the mod: {exc}", "bad")
+
+        self.worker.submit(work, done, failed, name="mc-remove")
+
+    def mc_download_mods(self, mods: Sequence[mc_mods.RemoteMod]) -> None:
+        mods = list(mods or [])
+        if not mods or self.ftp is None:
+            return
+        target = filedialog.askdirectory(parent=self, title="Save the mod(s) in this folder")
+        if not target:
+            return
+        ftp = self.ftp
+        self.begin_busy("Downloading mod(s) ...")
+
+        def work() -> List[Path]:
+            return mc_mods.download_mods(ftp, mods, Path(target),
+                                         progress=self.worker.progress(self.on_progress))
+
+        def done(saved: List[Path]) -> None:
+            self.end_busy()
+            self.set_status(f"Saved {len(saved)} mod(s) to {target}", "good")
+            self.log("Minecraft mods: downloaded " + ", ".join(str(p) for p in saved))
+
+        def failed(exc: BaseException) -> None:
+            self.end_busy()
+            self.set_status(f"Download failed: {exc}", "bad")
+
+        self.worker.submit(work, done, failed, name="mc-download")
+
+    def mc_show_mods(self, mods: Sequence[mc_mods.RemoteMod]) -> None:
+        """Open the mods folder in the file browser (the plugin tool's own tool)."""
+        mods = list(mods or [])
+        if not mods:
+            return
+        self.show_view("files")
+        files_view = self.views.get("files")
+        if isinstance(files_view, FilesView):
+            files_view.browser.go(parent_remote(mods[0].path))
+
+    def mc_choose_instance_root(self) -> None:
+        """Point the instance root anywhere on the console with the file browser."""
+        if self.ftp is None:
+            self.set_status("Connect to your PS4 first.", "warn")
+            return
+        dialog = RemoteBrowserDialog(
+            self, start=self.mc_root(), mode="folder",
+            prompt="Pick the folder that holds the launcher's instances")
+        chosen = dialog.show()
+        if not chosen:
+            return
+        self.config.mc_instance_root = str(chosen).rstrip("/") or "/"
+        try:
+            self.config.save()
+        except Exception as exc:
+            self.log(f"Could not save the instances folder: {exc}")
+        self.log(f"Minecraft instances folder is now {self.config.mc_instance_root}")
+        self.set_status(f"Instances folder: {self.config.mc_instance_root}", "good")
+        self.mc_refresh_async(quiet=True)
+
+    def install_dnd_support(self) -> None:
+        """Install the optional tkinterdnd2 package - only after a clear question."""
+        if not messagebox.askyesno(
+            "Enable drag & drop",
+            "Dragging files onto the window needs the optional package “tkinterdnd2”. "
+            "Nothing else in PS4 Manager needs it, and the app works without it.\n\n"
+            f"Install it now with\n{sys.executable} -m pip install --user tkinterdnd2\n\n"
+            "Then restart PS4 Manager and the drop area accepts files.",
+            parent=self,
+        ):
+            return
+        self.begin_busy("Installing drag & drop support ...")
+
+        def work() -> Tuple[int, str]:
+            proc = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "tkinterdnd2"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            return proc.returncode, (proc.stdout or "").strip()
+
+        def done(result: Tuple[int, str]) -> None:
+            self.end_busy()
+            code, output = result
+            tail = "\n".join(output.splitlines()[-6:])
+            self.log(f"pip install tkinterdnd2 exited with {code}")
+            if code == 0:
+                messagebox.showinfo(
+                    "Drag & drop",
+                    "Installed. Restart PS4 Manager and dropping a pack on the Minecraft mods page "
+                    "will work.\n\n" + tail, parent=self)
+            else:
+                messagebox.showerror("Drag & drop", f"pip could not install it (exit {code}):\n\n{tail}",
+                                     parent=self)
+
+        def failed(exc: BaseException) -> None:
+            self.end_busy()
+            self.set_status(f"Could not run pip: {exc}", "bad")
+
+        self.worker.submit(work, done, failed, name="dnd-install")
+
     # -- window -----------------------------------------------------------
     def on_close(self) -> None:
         # Stop serving packages and stop polling the console before the widgets go
@@ -5180,7 +7178,78 @@ def selftest() -> int:
     app.titles = {"CUSA12345": "Example Game"}
     app.installed_titles = ["CUSA12345", "CUSA12346"]
     app.views["plugins"].rebuild()
-    for key in ("plugins", "files", "settings"):
+    # the Minecraft page, with a Fabric and a disabled mod on the (fake) console
+    mc_view = app.views["mc"]
+    assert isinstance(mc_view, MinecraftView)
+    instance = mc_mods.Instance(
+        "roberix-1", f"{app.mc_root()}/roberix-1",
+        game=f"{app.mc_root()}/roberix-1/game",
+        mods=f"{app.mc_root()}/roberix-1/game/mods",
+        shaderpacks=f"{app.mc_root()}/roberix-1/game/shaderpacks",
+        mc_version="1.20.1", loader=mc_mods.FABRIC)
+    mc_view.set_instances([instance], instance.id)
+    mc_view.mods = [
+        mc_mods.RemoteMod(path=f"{instance.mods}/sodium.jar", file="sodium.jar",
+                          enabled=True, size=1024,
+                          meta=mc_mods.ModMeta(mod_id="sodium", name="Sodium",
+                                               version="0.5.8", loader=mc_mods.FABRIC)),
+        mc_mods.RemoteMod(path=f"{instance.mods}/iris.jar.disabled", file="iris.jar.disabled",
+                          enabled=False, size=2048,
+                          meta=mc_mods.ModMeta(mod_id="iris", name="Iris",
+                                               version="1.6.4", loader=mc_mods.FABRIC)),
+    ]
+    mc_view.rebuild()
+    assert mc_view.tree.exists("grp::on") and mc_view.tree.exists("grp::off")
+    # filter chips + search box
+    mc_view.set_kind("off")
+    assert mc_view.tree.exists("grp::off") and not mc_view.tree.exists("grp::on")
+    mc_view.var_search.set("sodium")
+    assert not mc_view._rows and mc_view.tree.exists("nomatch"), mc_view.tree.get_children()
+    mc_view.clear_filter()
+    assert mc_view.tree.exists("grp::on") and mc_view.tree.exists("grp::off")
+    mc_view.var_search.set("sodium")
+    assert [m.title for m in mc_view._rows.values()] == ["Sodium"]
+    assert mc_view.active_instance() is instance
+    mc_view.clear_filter()
+    # a console whose copy counter is pinned at 100 gets "finishing", not "done"
+    stuck_replies = [
+        {"status": "success", "error": 0, "length_total": 1024,
+         "transferred_total": 0, "local_copy_percent": 100},
+        {"status": "success", "error": 0, "length_total": 1024,
+         "transferred_total": 1024, "local_copy_percent": 100},
+    ]
+
+    class _StuckConsole(pkg_manager.RemoteInstaller):
+        def _post(self, path, payload=None, **_kwargs):
+            return stuck_replies.pop(0)
+
+    stuck = _StuckConsole("127.0.0.1")
+    assert stuck.progress(1).state == "preparing"
+    assert stuck.progress(1).finishing, "a pinned copy counter must not pass as done"
+    honest_replies = [{"status": "success", "error": 0, "length_total": 1024,
+                       "transferred_total": 1024, "local_copy_percent": 100}]
+
+    class _HonestConsole(pkg_manager.RemoteInstaller):
+        def _post(self, path, payload=None, **_kwargs):
+            return honest_replies.pop(0)
+
+    assert _HonestConsole("127.0.0.1").progress(1).state == "done"
+    # the title id inside a package header is what a finished download is checked against
+    with tempfile.NamedTemporaryFile(suffix=".pkg", delete=False) as handle:
+        handle.write(b"\0" * 0x40 + b"IV0000-CUSA12345_00-TESTSELFTEST00000")
+        header_pkg = Path(handle.name)
+    assert pkg_manager.title_id_from_pkg(header_pkg) == "CUSA12345"
+    header_pkg.unlink()
+    assert "PlayGo" in pkg_manager.describe_error(0x80B2000C)
+    assert "application installer" in pkg_manager.describe_error(0x80A31000)
+    # the console's error codes come out as sentences, not bare hex
+    assert "no free space" in pkg_manager.describe_error(0x80990039)
+    assert "already queued" in pkg_manager.describe_error(0x80990015)
+    assert "404" in pkg_manager.describe_error(0x80991404)
+    assert pkg_manager.describe_error(0x80990039).endswith("(0x80990039)")
+    assert "does not name" in pkg_manager.describe_error(0x8099ABCD)
+    assert pkg_manager.describe_error(0x80020001).startswith("the console answered")
+    for key in ("plugins", "mc", "files", "settings"):
         app.show_view(key)
         app.update()
     # dialogs

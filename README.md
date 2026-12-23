@@ -2,12 +2,12 @@
 
 A small desktop app for a **jailbroken PS4 over GoldHEN's FTP server**. It manages **plugins**
 (no FileZilla, no renaming `plugins.ini` to `.txt`, no manual editing), browses the console's
-**files**, and **installs, removes and moves packages** (`PKG manager`) — from a direct link or
-from a `.pkg` sitting on your PC. It is built to grow further PS4 tools, so the name stays
-general.
+**files**, **installs, removes and moves packages** (`PKG manager`) — from a direct link or
+from a `.pkg` sitting on your PC — and **installs Minecraft: Java Edition mods** into the Roberix launcher by dropping any mod file.
+It is built to grow further PS4 tools, so the name stays general.
 
-The PKG manager's back end lives in `pkg_manager.py` next to the app (standard library only, no
-`pip install` there either).
+The PKG manager's back end lives in `pkg_manager.py` next to the app, and the Minecraft tool's in
+`mc_mods.py` (standard library only, no `pip install` there either).
 
 ```
 python3 ps4_manager.py      # start the app
@@ -45,16 +45,80 @@ It remembers your PS4's address, connects on startup and shows every plugin from
 **Plugin files**
 - Browse, upload, download, delete, create folders — all over FTP.
 
+**Minecraft Java mods** (its own entry in the sidebar, beside the plugin tool)
+- The console plays *Minecraft: Java Edition* through the **Roberix launcher** (Minu Studio),
+  which keeps every instance in `/data/orbis-jdk/launcher/instances/<id>/game/`. That `game/`
+  folder is what a PC launcher calls `.minecraft`, so its `mods/` folder is where Fabric, Quilt,
+  Forge and NeoForge look for jars — and its `shaderpacks/` folder is where Iris (or OptiFine)
+  looks for shaders.
+- **Drop anything**: a `.jar`, `.zip`, `.mrpack`, `.rar`, `.7z`, `.tar.gz`, or a folder (a mod
+  folder, a `mods/` folder, an unpacked pack). The page reads the file instead of trusting its
+  name: a jar is a mod, the file with a `shaders/` folder inside it is a shader pack, an archive
+  is unpacked and every jar inside is used, and a `.mrpack` has the mods its index lists
+  downloaded and hash-checked (a Modrinth pack does not contain the jars themselves).
+- **The instance decides what fits.** Its Minecraft version and loader are read from the
+  instance (its metadata, else its `libraries/`), and each jar says for itself which loader and
+  Minecraft range it was built for (`fabric.mod.json`, `quilt.mod.json`,
+  `META-INF/mods.toml`/`neoforge.mods.toml`, `mcmod.info`). A mod built for another loader or
+  another Minecraft version is reported before it is copied, so a crash is not the first you
+  hear of it. Shader packs go to `shaderpacks/` and need Iris (Fabric/Quilt) or OptiFine/Forge.
+- Installed mods are listed in **Enabled / Disabled** groups with name, version, loader and
+  size. **Double-click** (or *Enable / Disable*) renames the jar to `.jar.disabled`, which is
+  how every launcher turns a mod off; **Remove** deletes it from the console, **Download** copies
+  it back to this PC, **Show in file browser** jumps to the folder. A search box and
+  **All / Enabled / Disabled** chips narrow the list, with `showing x of y` in the footer.
+- **Pick the instance** from the combobox when the launcher has several; the choice is saved.
+  **Change instances folder …** points the page somewhere else if the launcher's data ever moves.
+- Dropping the same file again replaces the copy already there, and every upload is size-checked
+  by the FTP layer, so a broken transfer is reported instead of leaving a jar the loader rejects.
+- **Drag & drop** straight onto the page, with the same optional `tkinterdnd2` install as before;
+  without it, **Add mods …** (multi-select) and `Ctrl+V` of a file copied in your file manager do
+  exactly the same. Nothing exists on the console until the launcher has made an instance, and
+  the page says so instead of inventing a folder.
+- Restart the instance in the launcher after adding something — the loader reads `mods/` at
+  launch, and Iris only shows shader packs it can see at that point.
+
 **PKG manager** (its own entry in the sidebar, beside the plugin tool)
 - **Install from a link**: paste a `http(s)://` URL to a `.pkg` (or to a `.json` manifest) and the
-  PS4 downloads and installs it by itself.
+  PS4 downloads and installs it by itself. Some Remote Package Installer builds only take a plain
+  `http://` link and answer an `https://` one with *Unexpected element value of parameter
+  'packages'*; there the file is downloaded on the PC first (a progress line in the log says so) and
+  then streamed to the console the way *Install from this PC* does, so the link works anyway.
 - **Install from this PC**: pick a `.pkg` on your PC and it is streamed to the console over HTTP
   while it installs. Nothing has to be copied to the console first, and no menu on the PS4 is
-  touched. Split packages (`name_0.pkg`, `name_1.pkg`, …) are sent as one package, in order.
+  touched. The console does the fetching, so the PC's LAN port (`9898` by default) has to be
+  reachable from the PS4 — with `ufw` active that means `ufw allow from <PS4 ip> to any port 9898`,
+  and a blocked port shows up as the install service dropping the request, not as a PC error. Split packages (`name_0.pkg`, `name_1.pkg`, …) are sent as one package, in order.
 - Live progress for every phase the console reports — *preparing*, *downloading* (with MB
-  counters) and *installing* — plus a **Stop** button, and the task id is logged.
+  counters) and *installing* — plus a **Stop** button, and the task id is logged. Some Remote
+  Package Installer builds report the copy counter as 100 from the first second, which would make a
+  finished download look finished before it is: there the page shows *finishing* and asks the
+  console's title list whether the title id really exists yet (read from the package's name or the
+  content id inside its header) before it says *Installed.*
+- **Readable install errors**: when the console refuses an install or a task fails, the code it
+  sends is explained in words — *the PS4 has no free space for this package (0x80990039)*,
+  *this title is already installed, or an install for it is already queued (0x80990015)* — instead
+  of a bare number. Thirty codes a package install can hit are covered, including the HTTP
+  statuses a link install ends with; an unknown code still says it came from the console's
+  installer and shows the hex value.
 - **Send a .pkg …** / **Delete from PS4**: move package files onto the console over FTP and remove
   them again (default folder `/data/pkg`, changeable in `ps4_manager_config.json` as `pkg_dir`).
+- **Send a folder …**: point it at a folder (your Downloads, a USB stick) and every `.pkg` in it is
+  copied onto the console in one go — several packages at once, files the console already has
+  skipped. What lands there is what GoldHEN's package installer reads, so the packages can then be
+  installed on the PS4 itself, with no PC and no FileZilla in the middle.
+- **Automatic verification**: nothing counts as sent until it is checked — an upload that a
+  connection reset interrupted is started over from the first byte, then every package is read
+  **back** off the console and its MD5 is compared with the file on your PC (streamed, nothing is
+  written to disk). Sizes are compared first, so a truncated copy is caught without reading it.
+  Each result is a line in the log (*Show log*) with byte counts, and a mismatch turns the send
+  status red instead of passing for a finished transfer. The read-back costs about one more send
+  per package, which is the price of actually knowing the copy is intact.
+- **Automatic repair**: a package that does not verify is fixed without asking — the damaged copy
+  is removed from the console, sent again and re-checked, twice at most. Only when that still fails
+  is the copy taken away and the send reported as failed, so `/data/pkg` never keeps a `.pkg` the
+  console's installer would choke on half-way through. A send over FTP that dies completely removes
+  its own partial file for the same reason.
 - **Installed on the PS4** lists the console's titles (system apps hidden, names from your title
   cache) and can **uninstall** one without touching the console.
 - Installing and uninstalling need one small homebrew service on the console — *Remote Package
@@ -120,6 +184,26 @@ It remembers your PS4's address, connects on startup and shows every plugin from
   enabled - and GoldHEN's BinLoader is marked *experimental*: on some builds it stops listening
   after a single connection, so toggle it again if it worked once and then stopped.
 
+**Homebrew dev** (its own sidebar entry)
+- **Build a .pkg here**: point it at an OpenOrbis PS4 toolchain (plus an LLVM `clang`/`ld.lld` and,
+  on minimal Linux installs, a folder holding `libssl.so.1.1` / `libtinfo.so.5`) and at a project
+  folder with a `Makefile`. *Build .pkg* runs `make` with `OO_PS4_TOOLCHAIN`, `PATH`,
+  `LD_LIBRARY_PATH` and `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT` set, streams the output into the
+  page and reports the `.pkg` that appeared. *Check* runs the whole prerequisite chain first and
+  names the part that is missing instead of leaving you with a PkgTool abort.
+- **Install what you built**: the build's package is served to the console and installed by the
+  console's own installer, the same route the PKG manager uses — nothing is copied to the PS4 by
+  hand.
+- **Payloads and feedback**: *Send payload…* pushes any `.bin`/`.elf` to GoldHEN's BinLoader, and
+  *Read kernel log* reads `printf_debug` output off port 3232 for ten seconds.
+- **Console app (live screen + buttons)**: an app built with the dev channel serves the frame it
+  just drew over TCP 3233 and accepts button taps, so *Connect*, *Up*, *Down*, *Cross*, *Circle* and
+  *Screenshot* drive and photograph the real UI from here. Each tap returns the app's state and
+  writes a PNG into `dev-shots/` beside the config file. A console without such an app simply
+  reports that it could not connect; nothing else on the page depends on it.
+- All of it lives in `devtools.py` (standard library only, no Tkinter): `check_toolchain`,
+  `build_project`, `newest_pkg`, `push_payload`, `capture_klog`, `AppControl`.
+
 **Comforts**
 - Dark, minimal flat theme built with the standard library (no Qt, no pip).
 - All network and file work runs on background threads — the window never freezes, transfers
@@ -144,6 +228,9 @@ Typical paths (the defaults):
 | --- | --- |
 | plugins.ini | `/data/GoldHEN/plugins.ini` |
 | plugins | `/data/GoldHEN/plugins/` |
+| Java instances | `/data/orbis-jdk/launcher/instances/` — one folder per instance |
+| Java mods | `/data/orbis-jdk/launcher/instances/<id>/game/mods/` |
+| Shader packs | `/data/orbis-jdk/launcher/instances/<id>/game/shaderpacks/` |
 
 > GoldHEN reads `plugins.ini` when it starts, so restart GoldHEN (or at least the game) after
 > changing something.
@@ -151,6 +238,12 @@ Typical paths (the defaults):
 ## Requirements
 
 - Python 3.8 or newer with Tkinter. **There is nothing to `pip install`.**
+  The one optional extra is `tkinterdnd2`, and only for dragging files onto the window; the app
+  offers to install it once, with a question first, and works without it.
+- `.jar`, `.zip` and `.tar.*` need nothing. `.rar` and `.7z` are unpacked with whatever the
+  machine has (`7z`, `7zz`, `7za`, `bsdtar` or `unrar`) — when none is installed the app says
+  which one to get instead of failing silently. A `.mrpack` is downloaded from Modrinth, so it
+  needs internet access on this PC.
 - If your Python is missing Tkinter (some Linux distros ship it separately) the script offers to
   install it for you on first run (`apt`/`dnf`/`yum`/`zypper`/`pacman`/`apk`/`brew`, asking for
   your password via `sudo`), then restarts itself. Use `--no-install` to disable that.
@@ -169,6 +262,10 @@ python3 ps4_manager.py [--host 192.168.1.50] [--port 2121] [--ini /data/GoldHEN/
 | `ps4_manager_config.json` | your saved FTP settings (delete it to start over) |
 | `backups/plugins-<timestamp>.ini` | automatic backups of plugins.ini |
 | `title_cache.json` | title id → game name cache |
+
+`mc_mods.py` is the Minecraft Java tool's back end (reading mod jars, unpacking archives,
+downloading a `.mrpack`, finding the launcher's instances and their `mods/` folders); it has
+no Tkinter in it and no state of its own.
 
 They live next to the script (falling back to `~/.config/ps4_plugin_manager/` if that folder is
 not writable).
@@ -196,13 +293,27 @@ Run it after editing to confirm the window still comes up; it shows nothing on s
   listed plugin; disabling then means removing the line.
 - Console folders that contain images/`param.sfo` may not be readable over FTP (GoldHEN answers
   `550`); game names fall back to the title id and nothing else breaks.
-- Big bogus sizes: GoldHEN's FTP reports nonsense sizes for a few very large files — cosmetic only.
+- Big files: GoldHEN's FTP reports the size of files of 4 GiB and above modulo 4 GiB (a known
+  GoldHEN bug), so a complete 5 GiB upload can look short. The PKG manager accounts for this and
+  does not send such a file again; verification still hashes it byte for byte.
 - *“Installer not running” in the PKG manager* — the console-side service on port 12800 is not up.
   If you left an installer payload in `payloads/` the manager already sent it, and the log says
   whether BinLoader accepted it (see the payload-server notes above); otherwise press **How to set
   it up** there: install the *Remote Package Installer* homebrew once (title id `FLTZ00003`, a store
   build — flatz's GitHub has the source and building it needs the private PS4 SDK) and start it
   before a transfer. Sending/deleting `.pkg` files on the console keeps working without it.
+- *“Installer busy” in the PKG manager* — the port is open but the service did not answer in time,
+  so it is running, not missing: Remote Package Installer handles its API and its transfers on one
+  thread and goes quiet for the length of a download. Progress picks up again when it answers; an
+  install request that timed out may still have been accepted, so check the PS4's notifications and
+  refresh the installed list before sending it again.
+- *“Unable to set up prerequisites” when installing from this PC* — the console could not fetch
+  the package from this PC at all: its connection was dropped before a single byte arrived on the
+  package server, which is what a PC firewall that denies incoming traffic by default (ufw, Windows
+  Defender) does. Allow incoming TCP on the package-server port — 9898 normally, or the port the log
+  names when it had to take another — from the console's address only, and press Install again. The
+  game file and the URL are fine in this case; sending the package over FTP to `/data/pkg` and
+  installing it on the console itself is the route that needs no inbound connection.
 - *No “PS4 Manager connected” notification on the console* — first, that switch is **off by
   default**; turn it on in the Payload server card. It also needs GoldHEN's BinLoader (the payload
   server pill says whether that is up), and the log names the reason when it cannot send, e.g.
@@ -210,6 +321,15 @@ Run it after editing to confirm the window still comes up; it shows nothing on s
   sent and GoldHEN reports the payload as launched but nothing appears, that is a loader-side
   limitation of that build — a payload-sent notification is not rendered there, and no payload can
   change that (the SDK's own reference sample behaves the same way).
+- *The package installer stops part-way with a download error* — the `.pkg` on the console is
+  usually short. A send over GoldHEN's FTP that hiccups can leave a truncated file behind, so the
+  upload now rewinds and starts over, the file is read back and hash-checked against the local copy,
+  and *Send a folder …* replaces a file that is smaller than the local one instead of skipping it.
+  It is then read back and hash-checked, and a copy that does not match is repaired automatically by
+  removing it and sending it again (the log shows "Auto repair: …" lines). Only if that fails twice
+  is the send reported as failed. Keep free space for the package *and* the installed game. For
+  a big game, *Install from this PC* streams it over HTTP instead and needs no copy on the console
+  at all.
 - *The console never starts downloading* — the PS4 has to reach your PC on the port shown in the
   PKG manager.
   If a firewall is up, allow that port (`sudo ufw allow 9898/tcp`). One transfer at a time: the

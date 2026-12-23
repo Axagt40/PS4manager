@@ -71,6 +71,14 @@ RPI_SOURCE_URL = "https://github.com/flatz/ps4_remote_pkg_installer"
 INSTALLER_PAYLOAD_NAMES = ("rpi.bin", "rpi.elf", "installer.bin", "installer.elf")
 INSTALLER_START_WAIT = 20.0     # how long the console gets to open the port
 INSTALLER_POLL = 0.5            # how often to look while waiting
+# Progress reads are the one call made on a timer, so their timeout has to be
+# short: a console that is busy must not freeze the progress bar for ten
+# seconds at a time.
+PROGRESS_TIMEOUT = 5.0
+# /api/install does real work before it answers (it reads the package header
+# over HTTP and registers the download with the console), so it gets far more
+# time than a plain status call.
+INSTALL_TIMEOUT = 45.0
 
 # The console writes hex literals (0x...) into its JSON replies, which is not
 # valid JSON - turn them into plain numbers before parsing.
@@ -87,6 +95,27 @@ class InstallerError(RuntimeError):
 
 class InstallerUnavailable(InstallerError):
     """Nothing is listening on the installer port (the one-time setup is missing)."""
+
+
+class InstallerPrerequisiteError(InstallerError):
+    """The console accepted the request but could not start the download.
+
+    Remote Package Installer fetches the package header from the URL it was
+    given *before* it answers, so this is what a console that cannot reach the
+    PC at all looks like: nothing arrives on the package server and the
+    installer gives up with "Unable to set up prerequisites". A firewall
+    dropping the connection is the usual reason, not the package file.
+    """
+
+
+class InstallerBusy(InstallerError):
+    """The port is open but the service did not answer in time.
+
+    Remote Package Installer serves its API and its own transfers on one
+    thread, so it can go silent for a while with a download running. That is
+    not the same thing as the service being absent, and must not be reported
+    as if it were.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +185,30 @@ def title_id_from_name(name: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
+# A package carries its content id (``IV0000-CUSA00001_00-...``) in the clear
+# right after its 0x30-byte header, which is how the console knows what it is
+# installing before it downloads anything.
+PKG_CONTENT_ID_OFFSET = 0x40
+PKG_CONTENT_ID_SIZE = 0x30
+
+
+def title_id_from_pkg(path) -> Optional[str]:
+    """The title id inside a package file's own header, or ``None``.
+
+    Used to ask the console whether a finished download really became an
+    installed title - a package picked from this PC may have any file name, so
+    the header is more reliable than the name.
+    """
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(PKG_CONTENT_ID_OFFSET)
+            raw = handle.read(PKG_CONTENT_ID_SIZE)
+    except OSError:
+        return None
+    text = raw.split(b"\x00", 1)[0].decode("ascii", "replace").strip()
+    return title_id_from_name(text)
+
+
 def split_package_parts(path: Path) -> List[Path]:
     """All pieces of a split package, in order.
 
@@ -184,6 +237,42 @@ def split_package_parts(path: Path) -> List[Path]:
         # a hole in the sequence - only send the file the user actually asked for
         return [path]
     return [item for _, item in parts]
+
+
+def download_to_pc(url: str, dest: Path, progress: Optional[Callable[[int, int], None]] = None,
+                   timeout: float = 60.0) -> Path:
+    """Fetch a link on this PC, for the console builds that refuse the link itself.
+
+    Some installer builds only accept ``http://`` package links and answer a
+    ``https://`` one with ``Unexpected element value of parameter 'packages'``.
+    The console cannot fetch such a file on its own, so it is downloaded here
+    and then served to it by :class:`LocalPkgServer`.
+    """
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    request = urllib.request.Request(url, headers={"User-Agent": "PS4Manager"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as reply:
+            total = int(reply.headers.get("Content-Length") or 0)
+            done = 0
+            with open(dest, "wb") as handle:
+                while True:
+                    block = reply.read(1 << 20)
+                    if not block:
+                        break
+                    handle.write(block)
+                    done += len(block)
+                    if progress:
+                        progress(done, total)
+    except Exception as exc:
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise InstallerError(f"Could not download {url}: {exc}") from exc
+    if not dest.stat().st_size:
+        raise InstallerError(f"{url} downloaded to an empty file")
+    return dest
 
 
 def _decode_reply(body: str) -> dict:
@@ -232,8 +321,93 @@ class TaskProgress:
         return self.state == "done"
 
     @property
+    def finishing(self) -> bool:
+        """Downloaded, but the console's copy counter cannot be trusted."""
+        return self.state == "finishing"
+
+    @property
     def failed(self) -> bool:
         return self.error != 0 or self.state == "error"
+
+
+# ---------------------------------------------------------------------------
+# BGFT error codes
+# ---------------------------------------------------------------------------
+
+# The console's own download/copy service, BGFT, answers a failed install with
+# a code rather than a sentence.  These are the ones a package install can
+# actually hit: names and CE numbers are from the PS4 dev wiki's error-code
+# table, and 0x80990088 from flatz' bgft.h.
+BGFT_ERRORS: Dict[int, str] = {
+    0x80990004: "the install request was malformed (invalid argument)",
+    0x80990006: "the console thinks this content does not need downloading and will not fetch it",
+    0x80990007: "the console does not allow an install through this API (API not permitted)",
+    0x80990008: "the console's installer hit an internal error - try the install once more",
+    0x80990009: "the console rejected the install API id",
+    0x8099000A: "the package manifest the console was given is malformed (XML format error)",
+    0x8099000B: "the install was cancelled on the console",
+    0x80990011: "the console ran out of memory for the install task",
+    0x80990014: "the install task id was in the wrong format",
+    0x80990015: "this title is already installed, or an install for it is already queued",
+    0x80990027: "the console got a bad HTTP status while fetching the package - check the link still works",
+    0x80990033: "the link does not end in .pkg, the only file type the console downloads",
+    0x80990035: "the console rejected the file name in the link",
+    0x80990036: "the HTTPS certificate could not be verified - serve the package over plain http://",
+    0x80990038: "the content id inside the package does not match the one the console expects",
+    0x80990039: "the PS4 has no free space for this package",
+    0x80990055: "the content id inside the package is invalid",
+    0x80990060: "the package has an inconsistent number of pieces - a piece of a split package is missing",
+    0x80990061: "the package size does not match its own header - the file is truncated or damaged",
+    0x80990070: "the package header points at a block that is not in the file - the download is damaged",
+    0x80990086: "this title is already downloading on the console - remove the old task first",
+    0x80990087: "a disc copy of the same title is installed - delete it before installing this",
+    0x80990088: "this exact version of the application is already installed",
+    0x80A31000: "the console's application installer was not initialized - restart the console-side installer",
+    0x80A31001: "the console's application installer ran out of memory",
+    0x80A40029: "the console's process starter says this application is already installed",
+    0x80A40048: "the patch package is larger than the console allows",
+    0x80B20006: "the console's PlayGo content service was already initialized",
+    0x80B20007: "the package is already open on the console",
+    0x80B20008: "the package is not open on the console",
+    0x80B20009: "the PlayGo handle the console was given is invalid",
+    0x80B2000A: "a NULL value reached the console's PlayGo service",
+    0x80B2000B: "a size value was invalid for the console's PlayGo service",
+    0x80B2000C: "the package's chunk id is invalid - the PlayGo layout does not match",
+    0x80B2000D: "a download speed value was invalid for the console's PlayGo service",
+    0x80B2000E: "this application does not support PlayGo, so it cannot be installed in chunks",
+    0x80B2000F: "the console does not permit that PlayGo operation",
+    0x80B20010: "a PlayGo locus value was invalid",
+    0x80991400: "the web server answered 400 instead of sending the package",
+    0x80991401: "the web server answered 401 (unauthorised) - the link needs a login",
+    0x80991402: "the web server answered 402 (payment required)",
+    0x80991403: "the web server answered 403 (forbidden) - the link has expired or is not allowed",
+    0x80991404: "the web server answered 404 - the package is not at that link any more",
+    0x80991405: "the web server answered 405 (method not allowed)",
+}
+
+
+def describe_error(code: int) -> str:
+    """One readable sentence for a code the console sent back.
+
+    Unknown codes still say which service refused: a ``0x8099xxxx`` is BGFT
+    turning the install down, anything else is reported as-is rather than
+    guessed at.
+    """
+    value = int(code) & 0xFFFFFFFF
+    known = BGFT_ERRORS.get(value)
+    if known:
+        return f"{known} (0x{value:08x})"
+    # the three services an install can be turned down by, by their ranges
+    for low, high, service in (
+        (0x80990000, 0x8099FFFF, "installer"),
+        (0x80A30000, 0x80A3FFFF, "application installer"),
+        (0x80A40000, 0x80A4FFFF, "process starter"),
+        (0x80B20000, 0x80B2FFFF, "PlayGo content service"),
+    ):
+        if low <= value <= high:
+            return (f"the console's {service} stopped with 0x{value:08x}, a code its own "
+                    "error list does not name")
+    return f"the console answered 0x{value:08x}"
 
 
 class RemoteInstaller:
@@ -245,6 +419,9 @@ class RemoteInstaller:
         self.port = int(port)
         self.timeout = float(timeout)
         self.logger = logger
+        # set once a reply shows the console reporting local_copy_percent=100
+        # before the download finished: from then on that counter says nothing
+        self.copy_counter_pinned = False
 
     # -- plumbing ---------------------------------------------------------
     def _log(self, message: str) -> None:
@@ -258,7 +435,8 @@ class RemoteInstaller:
     def url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
-    def _post(self, path: str, payload: Optional[dict] = None) -> dict:
+    def _post(self, path: str, payload: Optional[dict] = None,
+              timeout: Optional[float] = None) -> dict:
         url = f"{self.url}{path}"
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(
@@ -266,23 +444,73 @@ class RemoteInstaller:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(
+                    request, timeout=self.timeout if timeout is None else timeout) as response:
                 body = response.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:  # the service is there and said no
             detail = ""
             try:
-                detail = exc.read().decode("utf-8", "replace")[:160]
+                detail = exc.read().decode("utf-8", "replace")[:400]
             except Exception:
                 pass
-            raise InstallerError(f"{path}: PS4 answered HTTP {exc.code} {detail}".strip()) from exc
-        except (urllib.error.URLError, socket.timeout, OSError) as exc:
+            raise self._http_error(path, exc.code, detail) from exc
+        except InstallerError:
+            raise
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, (socket.timeout, TimeoutError)):
+                raise self._busy_error(path, timeout) from exc
+            if isinstance(reason, ConnectionRefusedError):
+                raise InstallerUnavailable(
+                    f"No installer service on {self.host}:{self.port} (connection refused). "
+                    "Remote Package Installer is not running.") from exc
             raise InstallerUnavailable(
-                f"No installer service on {self.host}:{self.port} "
-                f"({type(exc).__name__}). Remote Package Installer is not running."
-            ) from exc
+                f"The installer service on {self.host}:{self.port} could not be reached "
+                f"({type(reason).__name__}: {reason}).") from exc
+        except (socket.timeout, TimeoutError) as exc:
+            # The connection was accepted and then nothing came back: the port
+            # is open, the service is simply busy (see InstallerBusy).
+            raise self._busy_error(path, timeout) from exc
+        except ConnectionRefusedError as exc:
+            raise InstallerUnavailable(
+                f"No installer service on {self.host}:{self.port} (connection refused). "
+                "Remote Package Installer is not running.") from exc
+        except OSError as exc:
+            raise InstallerUnavailable(
+                f"The installer service on {self.host}:{self.port} could not be reached "
+                f"({type(exc).__name__}: {exc}).") from exc
         reply = _decode_reply(body)
         self._log(f"{path} -> {json.dumps(reply)[:200]}")
         return reply
+
+    def _http_error(self, path: str, code: int, detail: str) -> InstallerError:
+        """Turn the console's failure body into a sentence worth reading.
+
+        The service answers a refused install with a JSON object rather than an
+        HTTP status that says anything, and one of those bodies means "I could
+        not reach your package server" - which is a PC-side firewall problem,
+        not an install problem.
+        """
+        message = detail
+        try:
+            data = json.loads(_HEX_LITERAL.sub(lambda m: str(int(m.group(0), 16)), detail or ""))
+            if isinstance(data, dict):
+                message = str(data.get("error") or data.get("message") or detail)
+        except ValueError:
+            pass
+        if "prerequisite" in (message or "").lower():
+            return InstallerPrerequisiteError(
+                f"The console could not set up the download: {message.strip()} "
+                "It never fetched a byte from this PC, so the PC's firewall is almost certainly "
+                "dropping the console's connection - allow incoming TCP connections from the "
+                "console to this PC (the port of the link below) and try again.")
+        return InstallerError(f"{path}: PS4 answered HTTP {code} {detail}".strip())
+
+    def _busy_error(self, path: str, timeout: Optional[float]) -> "InstallerBusy":
+        waited = self.timeout if timeout is None else timeout
+        return InstallerBusy(
+            f"The installer service on {self.host}:{self.port} did not answer {path} within "
+            f"{waited:.0f} s - Remote Package Installer is running but busy with a transfer.")
 
     # -- capability -------------------------------------------------------
     def probe(self) -> bool:
@@ -302,13 +530,15 @@ class RemoteInstaller:
         urls = [u for u in urls if u]
         if not urls:
             raise InstallerError("No package URL to install.")
-        reply = self._post("/api/install", {"type": "direct", "packages": list(urls)})
+        reply = self._post("/api/install", {"type": "direct", "packages": list(urls)},
+                           timeout=max(self.timeout, INSTALL_TIMEOUT))
         return self._task_from(reply)
 
     def install_manifest(self, manifest_url: str) -> InstallTask:
         if not manifest_url:
             raise InstallerError("No manifest URL to install.")
-        reply = self._post("/api/install", {"type": "ref_pkg_url", "url": manifest_url})
+        reply = self._post("/api/install", {"type": "ref_pkg_url", "url": manifest_url},
+                           timeout=max(self.timeout, INSTALL_TIMEOUT))
         return self._task_from(reply)
 
     @staticmethod
@@ -316,10 +546,10 @@ class RemoteInstaller:
         status = str(reply.get("status", "")).lower()
         task_id = reply.get("task_id")
         if status != "success" or task_id is None:
-            raise InstallerError(
-                "The PS4 refused the install request: "
-                f"{reply.get('error', reply.get('message', json.dumps(reply)[:160]))}"
-            )
+            code = reply.get("error_code", reply.get("error"))
+            reason = (describe_error(code) if isinstance(code, int) else
+                      reply.get("message", json.dumps(reply)[:160]))
+            raise InstallerError(f"The PS4 refused the install request: {reason}")
         return InstallTask(task_id=int(task_id), title=str(reply.get("title", "")), raw=reply)
 
     def progress(self, task_id: int) -> TaskProgress:
@@ -331,30 +561,41 @@ class RemoteInstaller:
         what the PS4 shows as "copying").  Any of the counters can be missing,
         so decide from whatever is there.
         """
-        reply = self._post("/api/get_task_progress", {"task_id": int(task_id)})
+        reply = self._post("/api/get_task_progress", {"task_id": int(task_id)},
+                           timeout=min(self.timeout, PROGRESS_TIMEOUT))
         error = int(reply.get("error", 0) or 0)
         preparing = float(reply.get("preparing_percent", 0) or 0)
         total = int(reply.get("length_total", 0) or 0)
         transferred = int(reply.get("transferred_total", 0) or 0)
-        copying = float(reply.get("local_copy_percent", 0) or 0)
         download_pct = (transferred * 100.0 / total) if total else 0.0
         got_everything = bool(total) and transferred >= total
+        # The console sends local_copy_percent=100 from the very first poll,
+        # before a byte has downloaded (seen with length_total=0), so the copy
+        # counter is only believed once the download has actually finished -
+        # and if it said 100 before that, it is a constant on this build and
+        # says nothing even then.
+        copy_raw = float(reply.get("local_copy_percent", 0) or 0)
+        if copy_raw >= 100 and not got_everything:
+            self.copy_counter_pinned = True
+        copying = copy_raw if got_everything else 0.0
         if error:
             state, percent = "error", 0.0
-            detail = f"PS4 error 0x{error:08x}"
-        elif got_everything and copying >= 100:
+            detail = describe_error(error)
+        elif got_everything and copying >= 100 and not self.copy_counter_pinned:
             state, percent = "done", 100.0
             detail = "Installed."
-        elif copied_everything(total, transferred, copying, got_everything):
+        elif got_everything and self.copy_counter_pinned:
+            # the download is in, the console is copying - only the title list
+            # can say when that really finished
+            state, percent = "finishing", 100.0
+            detail = "Downloaded - the PS4 is finishing the install."
+        elif got_everything:
             state, percent = "installing", copying
             detail = f"Installing on the PS4 — {copying:.0f}%"
         elif download_pct > 0:
             state, percent = "downloading", download_pct
             detail = (f"Downloading to the PS4 — {download_pct:.0f}% "
                       f"({transferred // 1048576} / {total // 1048576} MB)")
-        elif copying > 0:
-            state, percent = "installing", copying
-            detail = f"Installing on the PS4 — {copying:.0f}%"
         else:
             state, percent = "preparing", preparing
             detail = f"Preparing — {preparing:.0f}%"
@@ -379,10 +620,10 @@ class RemoteInstaller:
         field_name, path = self.UNINSTALL_TARGETS[kind]
         reply = self._post(path, {field_name: value})
         if str(reply.get("status", "")).lower() != "success":
-            raise InstallerError(
-                f"The PS4 refused to uninstall {value}: "
-                f"{reply.get('error', json.dumps(reply)[:160])}"
-            )
+            code = reply.get("error_code", reply.get("error"))
+            reason = (describe_error(code) if isinstance(code, int) else
+                      json.dumps(reply)[:160])
+            raise InstallerError(f"The PS4 refused to uninstall {value}: {reason}")
         return reply
 
     def is_exists(self, title_id: str) -> Tuple[bool, Optional[int]]:
@@ -392,19 +633,35 @@ class RemoteInstaller:
         return exists, (int(size) if size is not None else None)
 
 
+@dataclass
+class ServiceCheck:
+    """What :func:`ensure_installer_running` found out.
+
+    ``busy`` is the third answer there is: the port is open and something
+    accepted the connection, it just did not get round to replying. Remote
+    Package Installer handles one request at a time, so that is what a console
+    in the middle of a transfer looks like - and it is neither ready nor
+    missing.
+    """
+
+    ready: bool
+    busy: bool
+    message: str
+
+
 def ensure_installer_running(installer: "RemoteInstaller",
                              payload: Optional[Path] = None,
                              push: Optional[Callable[[Path], str]] = None,
                              wait: float = INSTALLER_START_WAIT,
                              logger: Optional[Callable[[str], None]] = None
-                             ) -> Tuple[bool, str]:
+                             ) -> ServiceCheck:
     """Make sure the console's installer service answers, starting it if we can.
 
     Three steps, each one only when the step before it came up empty: ask the
     service, push the installer payload through GoldHEN's BinLoader, then wait
-    for the service to answer.  Returns ``(ready, message)`` and never raises -
-    a console that stays silent is reported, not thrown: the caller decides what
-    to say instead, and every step is one line in the log.
+    for the service to answer.  Returns what happened as a :class:`ServiceCheck`
+    and never raises - a console that stays silent is reported, not thrown: the
+    caller decides what to say instead, and every step is one line in the log.
 
     ``payload=None`` means "no payload to start it with" (nothing was dropped
     into payloads/, or it was already tried this session) and ``push`` is
@@ -421,34 +678,38 @@ def ensure_installer_running(installer: "RemoteInstaller",
 
     where = f"{installer.host}:{installer.port}"
     if installer.probe():
-        return True, f"The installer service is already running on {where}."
+        return ServiceCheck(True, False, f"The installer service is already running on {where}.")
+    # The API did not answer - but is the port even closed?  If it is open,
+    # something is listening there and merely busy, so nothing may be pushed:
+    # a payload sent to a working service would only disturb it.
+    if tcp_reachable(installer.host, installer.port):
+        message = (f"{where} accepts connections but the installer service did not answer - "
+                   "Remote Package Installer is running and busy with a transfer.")
+        log(message)
+        return ServiceCheck(False, True, message)
     if payload is None or push is None:
-        return False, (f"Nothing answers on {where}, and there is no installer payload to start it "
-                       f"with (payloads/ has none of {', '.join(INSTALLER_PAYLOAD_NAMES)}).")
+        return ServiceCheck(False, False,
+                            f"Nothing answers on {where}, and there is no installer payload to start "
+                            f"it with (payloads/ has none of {', '.join(INSTALLER_PAYLOAD_NAMES)}).")
 
     log(f"{where} is dead - sending {Path(payload).name} through the payload server.")
     try:
         reply = push(Path(payload))
     except Exception as exc:      # BinLoader off, payload refused, network hiccup
-        return False, (f"Nothing answers on {where}, and the installer payload could not be sent: "
-                       f"{' '.join(str(exc).split())}")
+        return ServiceCheck(False, False,
+                            f"Nothing answers on {where}, and the installer payload could not be "
+                            f"sent: {' '.join(str(exc).split())}")
     if reply:
         log(f"The payload server said: {' '.join(str(reply).split())[:200]}")
 
     log(f"Waiting for the installer service on {where} ...")
     if wait_for_service(installer.probe, timeout=wait):
-        return True, f"The installer payload started the service on {where} ({Path(payload).name})."
-    return False, (f"{Path(payload).name} was sent, but nothing is listening on {where} yet - on some "
-                   "GoldHEN builds a payload sent through BinLoader does not start.")
-
-
-def copied_everything(total: int, transferred: int, copying: float, got_everything: bool) -> bool:
-    """True while the console is copying the downloaded package into place."""
-    if copying <= 0:
-        return False
-    if total and not got_everything:
-        return False  # still downloading, whatever the copy counter says
-    return copying < 100
+        return ServiceCheck(True, False,
+                            f"The installer payload started the service on {where} "
+                            f"({Path(payload).name}).")
+    return ServiceCheck(False, False,
+                        f"{Path(payload).name} was sent, but nothing is listening on {where} yet - "
+                        "on some GoldHEN builds a payload sent through BinLoader does not start.")
 
 
 # ---------------------------------------------------------------------------

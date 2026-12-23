@@ -85,6 +85,12 @@ BinLoader, waits for the service to answer (up to 20 s) and carries on with the 
 sent when the folder holds no such file, and it is sent **once per session at most**: GoldHEN's
 BinLoader takes a single connection.
 
+The payload has to **listen** on 12800. Some scene payloads with the same job are one-shot
+instead: they register one download through `sceBgftServiceIntDebugDownloadRegisterPkg` and exit,
+taking the URL as an argument from the loader. Those never open the port, so the manager pushes
+the file, waits 20 s and reports it as *sent, but nothing is listening* — measured with the
+payload from [marcussacana/DirectPackageInstaller](https://github.com/marcussacana/DirectPackageInstaller).
+
 Two honest caveats, both GoldHEN-side:
 
 * BinLoader is experimental. On some builds it stops listening after one connection (toggle it on
